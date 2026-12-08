@@ -6,13 +6,9 @@
 #include <dt-bindings/pinctrl/rockchip.h>
 #include <dt-bindings/power/rk3568-power.h>
 
-/* 在 SDK 板级 DTS 末尾包含，I²C4 仅保留 IMX415 模组。 */
+/* I²C4 用于寄存器控制，图像通过 MIPI CSI-2 传输。 */
 &i2c4 {
 	status = "okay";
-
-	/delete-node/ vm149c@c;
-	/delete-node/ imx335@1a;
-	/delete-node/ ov13850@10;
 
 	imx415: imx415@1a {
 		compatible = "sony,imx415";
@@ -43,6 +39,7 @@
 	status = "okay";
 };
 
+/* 四通道全模式，port@0 接收，port@1 输出。 */
 &csi2_dphy0 {
 	status = "okay";
 
@@ -50,13 +47,11 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
+		/* 输入端连接 IMX415 的四条数据线。 */
 		port@0 {
 			reg = <0>;
 			#address-cells = <1>;
 			#size-cells = <0>;
-
-			/delete-node/ endpoint@1;
-			/delete-node/ endpoint@3;
 
 			mipi_in_ucam1: endpoint@2 {
 				reg = <2>;
@@ -65,6 +60,7 @@
 			};
 		};
 
+		/* 输出端把传感器数据送到 RKISP。 */
 		port@1 {
 			reg = <1>;
 			#address-cells = <1>;
@@ -82,10 +78,12 @@
 	status = "okay";
 };
 
+/* ISP 通过 IOMMU 访问图像缓冲。 */
 &rkisp_mmu {
 	status = "okay";
 };
 
+/* ISP 虚拟实例接收 D-PHY0 的图像数据。 */
 &rkisp_vir0 {
 	status = "okay";
 
