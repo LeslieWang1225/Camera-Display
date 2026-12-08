@@ -12,7 +12,7 @@ struct PreviewConfig {
     PreviewPath path = PreviewPath::Nv12;
     std::string device = "/dev/video0";
     std::string drmDevice = "/dev/dri/card0";
-    v4l2_rect crop{1344, 56, 1152, 2048}; // 4K 源图坐标下的默认 9:16 区域。
+    v4l2_rect crop{1316, 8, 1206, 2144}; // 4K 源图内偶数对齐的最大 9:16 区域。
     int seconds = 10;
 };
 
