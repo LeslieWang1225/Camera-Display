@@ -46,6 +46,8 @@ struct FrameBuffer {
     explicit FrameBuffer(int card) : drm(card) {}
     ~FrameBuffer()
     {
+        if (pixels)
+            munmap(pixels, size);
         if (id && drmModeRmFB(drm, id) != 0)
             std::perror("Remove DRM framebuffer");
         if (handle) {
@@ -93,16 +95,22 @@ struct FrameBuffer {
                             handles, pitches, offsets, &id, 0) == 0, "RGB ADDFB2");
     }
 
-    void clear()
+    uint8_t* mapPixels() const
     {
-        // 只在直显需要建立黑色背景时清零一次。
         drm_mode_map_dumb map{};
         map.handle = handle;
         check(drmIoctl(drm, DRM_IOCTL_MODE_MAP_DUMB, &map) == 0, "MAP_DUMB");
-        auto* pixels = mmap(nullptr, size, PROT_WRITE, MAP_SHARED, drm, map.offset);
-        check(pixels != MAP_FAILED, "Map background");
-        std::memset(pixels, 0, size);
-        munmap(pixels, size);
+        auto* mapped = mmap(nullptr, size, PROT_WRITE, MAP_SHARED, drm, map.offset);
+        check(mapped != MAP_FAILED, "Map DRM buffer");
+        return static_cast<uint8_t*>(mapped);
+    }
+
+    void clear()
+    {
+        // 只在直显需要建立黑色背景时清零一次。
+        auto* mapped = mapPixels();
+        std::memset(mapped, 0, size);
+        munmap(mapped, size);
     }
 
     const int drm;
@@ -111,6 +119,7 @@ struct FrameBuffer {
     uint32_t pitch = 0;
     uint64_t size = 0;
     bool imported = false;
+    uint8_t* pixels = nullptr;
 };
 
 // 属性 ID 由驱动分配，提交前按名称查找。
@@ -411,6 +420,37 @@ private:
     std::array<Target, 2> targets_;
 };
 
+void scaleNv12ToXrgb(const std::vector<uint8_t>& source, const v4l2_rect& crop,
+                     uint8_t* target, uint32_t pitch)
+{
+    const auto* chroma = source.data() + size_t(crop.width) * crop.height;
+    std::array<uint32_t, panelWidth> columns;
+    for (uint32_t x = 0; x < panelWidth; ++x)
+        columns[x] = (2 * x + 1) * crop.width / (2 * panelWidth);
+
+    const auto channel = [](int value) {
+        return static_cast<uint8_t>(std::clamp((value + 128) / 256, 0, 255));
+    };
+    for (uint32_t y = 0; y < panelHeight; ++y) {
+        const auto sourceY = (2 * y + 1) * crop.height / (2 * panelHeight);
+        const auto* lumaRow = source.data() + size_t(sourceY) * crop.width;
+        const auto* chromaRow = chroma + size_t(sourceY / 2) * crop.width;
+        auto* output = target + size_t(y) * pitch;
+        for (const auto sourceX : columns) {
+            // 最近邻缩放并按 BT.601 全范围转色。XRGB8888 按小端字节序写入。
+            const int luma = lumaRow[sourceX] * 256;
+            const auto uv = sourceX & ~1u;
+            const int cb = chromaRow[uv] - 128;
+            const int cr = chromaRow[uv + 1] - 128;
+            output[0] = channel(luma + 454 * cb);
+            output[1] = channel(luma - 88 * cb - 183 * cr);
+            output[2] = channel(luma + 359 * cr);
+            output[3] = 0;
+            output += 4;
+        }
+    }
+}
+
 CameraFrame captureFrame(V4L2Capture& camera, const volatile std::sig_atomic_t& stopRequested)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -429,7 +469,7 @@ CameraFrame captureFrame(V4L2Capture& camera, const volatile std::sig_atomic_t& 
 
 CaptureConfig captureConfig(const PreviewConfig& preview)
 {
-    const bool rga = preview.path == PreviewPath::Rga;
+    const bool direct = preview.path == PreviewPath::Nv12;
     const auto& crop = preview.crop;
     // 4:2:0 裁切需要偶数对齐，输出比例与 DSI 面板一致。
     if (preview.seconds < 1 || preview.seconds > 1800 || crop.left < 0 || crop.top < 0 ||
@@ -439,10 +479,10 @@ CaptureConfig captureConfig(const PreviewConfig& preview)
         throw std::invalid_argument("Preview requires an aligned 9:16 crop within 3840x2160 and a duration of 1..1800 s");
     CaptureConfig config;
     config.device = preview.device;
-    // 直显由 ISP 裁切缩放，RGA 路径先采 4K 再裁切。
-    config.width = rga ? 3840 : panelWidth;
-    config.height = rga ? 2160 : panelHeight;
-    config.useCrop = !rga;
+    // 直显由 ISP 裁切缩放，其余路径先采 4K 再处理。
+    config.width = direct ? panelWidth : 3840;
+    config.height = direct ? panelHeight : 2160;
+    config.useCrop = direct;
     config.crop = preview.crop;
     return config;
 }
@@ -467,12 +507,13 @@ struct ResetScanout {
 void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t& stopRequested)
 {
     using Clock = std::chrono::steady_clock;
+    const bool direct = config.path == PreviewPath::Nv12;
     const bool rga = config.path == PreviewPath::Rga;
     V4L2Capture camera(captureConfig(config));
     DsiOutput display(config.drmDevice);
     uint32_t captured = 0, displayed = 0, flips = 0, errors = 0, timeouts = 0, previous = 0;
     uint64_t gaps = 0;
-    double rgaTime = 0, flipTime = 0;
+    double processingTime = 0, flipTime = 0;
     std::vector<double> flipSamples;
     auto start = Clock::now();
     {
@@ -482,10 +523,17 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
         FrameBuffer rgbB(display.fd());
         ResetScanout reset(display);
         std::unique_ptr<RgaProcessor> processor;
-        if (rga) {
-            processor.reset(new RgaProcessor(camera.bufferCount()));
+        std::vector<uint8_t> cpuCrop;
+        if (!direct) {
             rgbA.allocateRgb();
             rgbB.allocateRgb();
+            if (rga) {
+                processor.reset(new RgaProcessor(camera.bufferCount()));
+            } else {
+                rgbA.pixels = rgbA.mapPixels();
+                rgbB.pixels = rgbB.mapPixels();
+                cpuCrop.resize(size_t(config.crop.width) * config.crop.height * 3 / 2);
+            }
         }
         camera.start();
         auto frame = captureFrame(camera, stopRequested);
@@ -495,7 +543,7 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
         uint32_t scanning = 0;
         const auto& format = camera.format();
         std::printf("mode=preview path=%s device=%s drm=%s crop=%d,%d,%u,%u\n",
-                    rga ? "rga" : "nv12", config.device.c_str(), config.drmDevice.c_str(),
+                    direct ? "nv12" : (rga ? "rga" : "cpu"), config.device.c_str(), config.drmDevice.c_str(),
                     config.crop.left, config.crop.top, config.crop.width, config.crop.height);
         std::printf("Source NV12 %ux%u stride=%u Y=%u UV=%u buffers=%zu\n",
                     format.width, format.height, format.stride, frame.offsets[0], frame.offsets[1],
@@ -514,13 +562,18 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
                 camera.requeue(frame.index);
             } else {
                 const bool first = displayed == 0;
-                if (rga) {
+                if (!direct) {
                     // 每轮只写当前未扫描的 RGB 缓冲。
                     auto& target = displayed % 2 ? rgbB : rgbA;
                     const auto processing = Clock::now();
-                    processor->render(format, frame, target, displayed % 2, config.crop);
-                    rgaTime += std::chrono::duration<double, std::milli>(Clock::now() - processing).count();
-                    camera.requeue(frame.index); // RGA 已完成源帧读取。
+                    if (rga) {
+                        processor->render(format, frame, target, displayed % 2, config.crop);
+                    } else {
+                        camera.copyNv12Crop(frame, config.crop, cpuCrop);
+                        scaleNv12ToXrgb(cpuCrop, config.crop, target.pixels, target.pitch);
+                    }
+                    processingTime += std::chrono::duration<double, std::milli>(Clock::now() - processing).count();
+                    camera.requeue(frame.index);
                     const auto submitted = Clock::now();
                     if (first)
                         display.presentRgb(target.id);
@@ -572,7 +625,7 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
         // 直显的最后一帧仍在扫描，先解绑显示再归还。
         display.clear();
         sources.clear();
-        if (!rga && displayed)
+        if (direct && displayed)
             camera.requeue(scanning);
     }
     const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
@@ -583,9 +636,10 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
     std::sort(flipSamples.begin(), flipSamples.end());
     const auto p95 = flips ? flipSamples[(flipSamples.size() - 1) * 95 / 100] : 0;
     std::printf("captured=%u displayed=%u flip_done=%u gaps=%llu errors=%u timeouts=%u "
-                "display_fps=%.2f rga_mean_ms=%.3f flip_mean_ms=%.3f flip_p95_ms=%.3f stopped=%s\n",
+                "display_fps=%.2f rga_mean_ms=%.3f cpu_mean_ms=%.3f flip_mean_ms=%.3f flip_p95_ms=%.3f stopped=%s\n",
                 captured, displayed, flips, static_cast<unsigned long long>(gaps), errors, timeouts,
-                elapsed > 0 ? displayed / elapsed : 0, rga && displayed ? rgaTime / displayed : 0,
+                elapsed > 0 ? displayed / elapsed : 0, rga && displayed ? processingTime / displayed : 0,
+                !direct && !rga && displayed ? processingTime / displayed : 0,
                 flips ? flipTime / flips : 0, p95, stopRequested ? "signal" : "normal");
     std::puts("Display released; camera format restored");
     if (errors || timeouts || gaps || displayed == 0)

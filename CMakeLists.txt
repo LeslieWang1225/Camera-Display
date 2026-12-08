@@ -7,7 +7,7 @@ target_include_directories(course_capture PUBLIC inc)
 add_executable(camera_app src/main.cpp)
 target_link_libraries(camera_app PRIVATE course_capture)
 set_target_properties(camera_app course_capture PROPERTIES
-    CXX_STANDARD 11
+    CXX_STANDARD 17
     CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO
 )
@@ -32,7 +32,7 @@ if(COURSE_BUILD_DISPLAY_ONCE)
     target_include_directories(course_preview PUBLIC inc PRIVATE "${CAMERA_DRM_HEADERS}")
     target_link_libraries(course_preview PUBLIC course_capture drm rga)
     set_target_properties(course_preview PROPERTIES
-        CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     target_compile_options(course_preview PRIVATE -Wall -Wextra -Wpedantic)
     target_link_libraries(camera_app PRIVATE course_preview)
     # 只在链接预览库的构建中启用预览入口。

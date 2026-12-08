@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <system_error>
 
@@ -213,6 +214,39 @@ void V4L2Capture::requeue(uint32_t index)
     queue(index);
 }
 
+void V4L2Capture::copyNv12Crop(const CameraFrame& frame, const v4l2_rect& crop,
+                             std::vector<uint8_t>& pixels)
+{
+    auto& memory = buffers_.at(frame.index);
+    if (!memory.dequeued || (frame.flags & V4L2_BUF_FLAG_ERROR))
+        throw std::logic_error("Cannot copy this frame");
+    const auto ySize = uint64_t(crop.width) * crop.height;
+    if (crop.left < 0 || crop.top < 0 || !crop.width || !crop.height ||
+        (crop.left | crop.top | crop.width | crop.height) % 2 ||
+        uint64_t(crop.left) + crop.width > format_.width ||
+        uint64_t(crop.top) + crop.height > format_.height || pixels.size() != ySize + ySize / 2)
+        throw std::invalid_argument("Invalid NV12 copy rectangle or destination size");
+
+    // 每个采集槽位只映射一次，CPU 读访问仍需 DMA-BUF 同步。
+    if (!memory.mapped) {
+        const auto* mapped = mmap(nullptr, memory.length, PROT_READ, MAP_SHARED, fd_, memory.offset);
+        if (mapped == MAP_FAILED)
+            throw std::system_error(errno, std::generic_category(), "Map capture buffer");
+        memory.mapped = static_cast<const uint8_t*>(mapped);
+    }
+    dma_buf_sync sync{DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+    checkedIoctl(memory.dmaFd, DMA_BUF_IOCTL_SYNC, &sync, "Sync CPU read start");
+    const auto* y = memory.mapped + frame.offsets[0] + size_t(crop.top) * format_.stride + crop.left;
+    const auto* uv = memory.mapped + frame.offsets[1] + size_t(crop.top / 2) * format_.stride + crop.left;
+    for (uint32_t row = 0; row < crop.height; ++row)
+        std::memcpy(pixels.data() + size_t(row) * crop.width, y + size_t(row) * format_.stride, crop.width);
+    for (uint32_t row = 0; row < crop.height / 2; ++row)
+        std::memcpy(pixels.data() + ySize + size_t(row) * crop.width,
+                    uv + size_t(row) * format_.stride, crop.width);
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    checkedIoctl(memory.dmaFd, DMA_BUF_IOCTL_SYNC, &sync, "Sync CPU read end");
+}
+
 void V4L2Capture::saveFrame(const CameraFrame& frame, const std::string& path) const
 {
     const auto& memory = buffers_.at(frame.index);
@@ -287,6 +321,8 @@ void V4L2Capture::close()
         release(VIDIOC_STREAMOFF, &type);
     }
     for (const auto& buffer : buffers_) {
+        if (buffer.mapped && munmap(const_cast<uint8_t*>(buffer.mapped), buffer.length) < 0 && !firstError)
+            firstError = errno;
         if (buffer.dmaFd >= 0)
             ::close(buffer.dmaFd);
     }

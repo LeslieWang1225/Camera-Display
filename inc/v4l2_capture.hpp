@@ -58,6 +58,7 @@ public:
     DequeueResult dequeue(CameraFrame& frame, int timeoutMs);
     // 确认下游已读完后，才把槽位归还给驱动。
     void requeue(uint32_t index);
+    void copyNv12Crop(const CameraFrame& frame, const v4l2_rect& crop, std::vector<uint8_t>& pixels);
     void saveFrame(const CameraFrame& frame, const std::string& path) const;
     void stop();
     void close();
@@ -68,6 +69,7 @@ private:
         uint32_t length = 0;
         uint32_t offset = 0; // 设备 mmap 偏移，与帧内平面偏移独立。
         bool dequeued = false;
+        const uint8_t* mapped = nullptr;
     };
 
     void queue(uint32_t index);

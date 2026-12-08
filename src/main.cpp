@@ -20,7 +20,7 @@ void usage()
     std::cout << "Usage: camera_app [--mode capture] [--device PATH] [--width N] [--height N]\n"
                  "                  [--frames N] [--duration SECONDS] [--save-frame PATH]\n"
                  "                  [--crop LEFT,TOP,WIDTH,HEIGHT]\n"
-                 "       camera_app --mode preview [--path nv12|rga] [--device PATH]\n"
+                 "       camera_app --mode preview [--path nv12|rga|cpu] [--device PATH]\n"
                  "                  [--drm-device PATH] [--duration SECONDS] [--crop LEFT,TOP,WIDTH,HEIGHT]\n";
 }
 
@@ -89,8 +89,11 @@ Options parse(int argc, char** argv)
             options.config.useCrop = true;
         } else if (key == "--mode" && (value == "capture" || value == "preview")) {
             options.previewMode = value == "preview";
-        } else if (key == "--path" && (value == "nv12" || value == "rga")) {
-            options.preview.path = value == "rga" ? PreviewPath::Rga : PreviewPath::Nv12;
+        } else if (key == "--path" && (value == "nv12" || value == "rga" || value == "cpu")) {
+            if (value == "cpu")
+                options.preview.path = PreviewPath::Cpu;
+            else
+                options.preview.path = value == "rga" ? PreviewPath::Rga : PreviewPath::Nv12;
             options.previewOptionsSet = true;
         } else if (key == "--drm-device") {
             options.preview.drmDevice = value;

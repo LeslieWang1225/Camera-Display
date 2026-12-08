@@ -5,8 +5,8 @@
 
 #include <linux/videodev2.h>
 
-// Nv12 由 ISP 处理后直显，Rga 使用独立 RGB 显示缓冲。
-enum class PreviewPath { Nv12, Rga };
+// Nv12 由 ISP 处理后直显，Rga 和 Cpu 使用独立 RGB 显示缓冲。
+enum class PreviewPath { Nv12, Rga, Cpu };
 
 struct PreviewConfig {
     PreviewPath path = PreviewPath::Nv12;
