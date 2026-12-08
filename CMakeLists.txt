@@ -1,8 +1,9 @@
 cmake_minimum_required(VERSION 3.10)
 project(course_camera LANGUAGES CXX)
 
-add_library(course_capture STATIC src/capture/v4l2_capture.cpp)
-target_include_directories(course_capture PUBLIC include)
+# 采集库可独立构建，供命令行程序和预览共用。
+add_library(course_capture STATIC src/v4l2_capture.cpp)
+target_include_directories(course_capture PUBLIC inc)
 add_executable(camera_app src/main.cpp)
 target_link_libraries(camera_app PRIVATE course_capture)
 set_target_properties(camera_app course_capture PROPERTIES
@@ -15,6 +16,7 @@ target_compile_options(course_capture PRIVATE -Wall -Wextra -Wpedantic)
 
 option(COURSE_BUILD_DISPLAY_ONCE "Enable RK3568 camera preview" OFF)
 if(COURSE_BUILD_DISPLAY_ONCE)
+    # 交叉编译时，从编译器的 sysroot 查找板端 libdrm 头文件。
     execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-sysroot
         OUTPUT_VARIABLE camera_sysroot OUTPUT_STRIP_TRAILING_WHITESPACE)
     if(camera_sysroot)
@@ -26,12 +28,13 @@ if(COURSE_BUILD_DISPLAY_ONCE)
     if(NOT CAMERA_DRM_HEADERS)
         message(FATAL_ERROR "libdrm headers were not found in the selected SDK")
     endif()
-    add_library(course_preview STATIC src/display/display_preview.cpp)
-    target_include_directories(course_preview PUBLIC include PRIVATE "${CAMERA_DRM_HEADERS}")
+    add_library(course_preview STATIC src/display_preview.cpp)
+    target_include_directories(course_preview PUBLIC inc PRIVATE "${CAMERA_DRM_HEADERS}")
     target_link_libraries(course_preview PUBLIC course_capture drm rga)
     set_target_properties(course_preview PROPERTIES
         CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     target_compile_options(course_preview PRIVATE -Wall -Wextra -Wpedantic)
     target_link_libraries(camera_app PRIVATE course_preview)
+    # 只在链接预览库的构建中启用预览入口。
     target_compile_definitions(camera_app PRIVATE COURSE_WITH_PREVIEW=1)
 endif()

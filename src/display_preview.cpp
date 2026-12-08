@@ -1,5 +1,5 @@
-#include "capture/v4l2_capture.hpp"
-#include "display/display_preview.hpp"
+#include "display_preview.hpp"
+#include "v4l2_capture.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -23,6 +23,7 @@
 #include <rga/rga.h>
 
 namespace {
+// 使用 DSI 面板的原生扫描坐标。
 constexpr uint32_t panelWidth = 1080;
 constexpr uint32_t panelHeight = 1920;
 void check(bool success, const char* operation)
@@ -31,6 +32,7 @@ void check(bool success, const char* operation)
         throw std::system_error(errno ? errno : EIO, std::generic_category(), operation);
 }
 
+// 用对象生命周期托管 fd。
 struct File {
     explicit File(int fd) : value(fd) { check(value >= 0, "open file"); }
     ~File() { close(value); }
@@ -39,6 +41,7 @@ struct File {
     int value;
 };
 
+// 注册 framebuffer 布局，并托管对应的 DRM 缓冲句柄。
 struct FrameBuffer {
     explicit FrameBuffer(int card) : drm(card) {}
     ~FrameBuffer()
@@ -64,6 +67,7 @@ struct FrameBuffer {
     {
         check(drmPrimeFDToHandle(drm, frame.dmaFd, &handle) == 0, "Import camera DMA-BUF");
         imported = true;
+        // NV12 的 Y 和 UV 共用句柄，靠各自的偏移定位。
         const uint32_t handles[4] = {handle, handle};
         const uint32_t pitches[4] = {format.stride, format.stride};
         const uint32_t offsets[4] = {frame.offsets[0], frame.offsets[1]};
@@ -73,6 +77,7 @@ struct FrameBuffer {
 
     void allocateRgb()
     {
+        // 由 DRM 分配线性显示缓冲，行跨度以返回的 pitch 为准。
         drm_mode_create_dumb dumb{};
         dumb.width = panelWidth;
         dumb.height = panelHeight;
@@ -90,6 +95,7 @@ struct FrameBuffer {
 
     void clear()
     {
+        // 只在直显需要建立黑色背景时清零一次。
         drm_mode_map_dumb map{};
         map.handle = handle;
         check(drmIoctl(drm, DRM_IOCTL_MODE_MAP_DUMB, &map) == 0, "MAP_DUMB");
@@ -107,6 +113,7 @@ struct FrameBuffer {
     bool imported = false;
 };
 
+// 属性 ID 由驱动分配，提交前按名称查找。
 uint32_t propertyId(int drm, const drmModeObjectProperties& properties, const char* name,
                     uint64_t* value = nullptr)
 {
@@ -122,6 +129,7 @@ uint32_t propertyId(int drm, const drmModeObjectProperties& properties, const ch
     throw std::runtime_error(std::string("Missing DRM property: ") + name);
 }
 
+// 管理 DSI 显示模式、图层、翻页和退出恢复。
 class DsiOutput {
 public:
     explicit DsiOutput(const std::string& device)
@@ -132,6 +140,7 @@ public:
         std::unique_ptr<drmModeRes, decltype(&drmModeFreeResources)> resources(
             drmModeGetResources(card_.value), drmModeFreeResources);
         check(resources != nullptr, "DRM resources");
+        // 从已连接的 DSI 找到原生模式，再经 encoder 定位 CRTC。
         for (int i = 0; i < resources->count_connectors; ++i) {
             std::unique_ptr<drmModeConnector, decltype(&drmModeFreeConnector)> connector(
                 drmModeGetConnector(card_.value, resources->connectors[i]), drmModeFreeConnector);
@@ -151,6 +160,7 @@ public:
                 continue;
             connector_ = connector->connector_id;
             mode_ = *selected;
+            // possible_crtcs 的位号对应资源数组下标。
             crtc_ = encoder->crtc_id ? encoder->crtc_id : resources->crtcs[__builtin_ctz(encoder->possible_crtcs)];
             const auto* found = std::find(resources->crtcs, resources->crtcs + resources->count_crtcs, crtc_);
             crtcIndex_ = static_cast<unsigned>(found - resources->crtcs);
@@ -175,6 +185,7 @@ public:
 
     void presentNv12(uint32_t fb)
     {
+        // 若 CRTC 尚未运行在目标模式，先用背景建立扫描时序。
         if (!previous_.mode_valid || previous_.width != panelWidth || previous_.height != panelHeight) {
             background_.allocateRgb();
             background_.clear();
@@ -194,6 +205,7 @@ public:
 
     void flipNv12(uint32_t fb)
     {
+        // 首帧已设定图层位置和大小，后续只更新 FB_ID。
         std::unique_ptr<drmModeAtomicReq, decltype(&drmModeAtomicFree)> request(
             drmModeAtomicAlloc(), drmModeAtomicFree);
         check(activePlane_ && request, "Allocate overlay flip");
@@ -206,6 +218,7 @@ public:
 
     void flipRgb(uint32_t fb)
     {
+        // RGB 在主平面上使用 legacy page flip。
         flipDone_ = false;
         check(drmModePageFlip(card_.value, crtc_, fb, DRM_MODE_PAGE_FLIP_EVENT, &flipDone_) == 0,
               "Submit RGB page flip");
@@ -214,6 +227,7 @@ public:
 
     void waitVBlank() const
     {
+        // 首帧设定显示模式后，等待一次垂直消隐。
         drmVBlank event{};
         event.request.type = static_cast<drmVBlankSeqType>(DRM_VBLANK_RELATIVE |
             (crtcIndex_ << DRM_VBLANK_HIGH_CRTC_SHIFT));
@@ -225,6 +239,7 @@ public:
 
     void clear()
     {
+        // 先解绑相机图层，再恢复进入预览前的显示状态。
         if (activePlane_) {
             setPlane(0, oldColor_);
             activePlane_ = false;
@@ -242,6 +257,7 @@ public:
 private:
     void waitFlip(bool& done) const
     {
+        // 读取 DRM 事件后，由 libdrm 回调确认翻页完成。
         drmEventContext event{};
         event.version = 2;
         event.page_flip_handler = [](int, unsigned, unsigned, unsigned, void* data) {
@@ -273,6 +289,7 @@ private:
 
     void selectNv12Plane()
     {
+        // 查找可绑定当前 CRTC、支持 NV12 且空闲的 overlay。
         std::unique_ptr<drmModePlaneRes, decltype(&drmModeFreePlaneResources)> planes(
             drmModeGetPlaneResources(card_.value), drmModeFreePlaneResources);
         check(planes != nullptr, "DRM planes");
@@ -315,6 +332,7 @@ private:
         add("CRTC_ID", fb ? crtc_ : 0);
         add("COLOR_SPACE", color);
         if (fb) {
+            // 源矩形使用 16.16 定点坐标，屏幕目标矩形使用像素。
             add("SRC_X", 0);
             add("SRC_Y", 0);
             add("SRC_W", panelWidth << 16);
@@ -344,6 +362,7 @@ struct RgaHandle {
     rga_buffer_handle_t value;
 };
 
+// 缓存输入和输出的 RGA 导入句柄，并同步提交硬件处理。
 class RgaProcessor {
 public:
     explicit RgaProcessor(std::size_t bufferCount) : sources_(bufferCount) {}
@@ -351,6 +370,7 @@ public:
     void render(const CaptureFormat& format, const CameraFrame& frame,
                 const FrameBuffer& target, unsigned targetIndex, const v4l2_rect& region)
     {
+        // RGA 按连续 NV12 的默认布局寻址，要求 Y 从 fd 的起点开始。
         if (frame.offsets[0] != 0 || frame.offsets[1] != format.stride * format.height)
             throw std::runtime_error("RGA requires contiguous NV12 at DMA-BUF offset zero");
         auto& input = sources_.at(frame.index);
@@ -359,10 +379,12 @@ public:
                                                      RK_FORMAT_YCbCr_420_SP)));
         auto& output = targets_.at(targetIndex);
         if (!output.handle) {
+            // 将 DRM 目标导出给 RGA，RGA 直接写入待显示缓冲。
             int fd = -1;
             check(drmPrimeHandleToFD(target.drm, target.handle, DRM_CLOEXEC | DRM_RDWR, &fd) == 0,
                   "RGB PRIME export");
             output.fd.reset(new File(fd));
+            // DRM pitch 以字节计，RGA 的 RGB 行跨度以像素计。
             output.handle.reset(new RgaHandle(importbuffer_fd(
                 fd, target.pitch / 4, panelHeight, RK_FORMAT_BGRX_8888)));
         }
@@ -373,6 +395,7 @@ public:
         destination.color_space_mode = IM_YUV_TO_RGB_BT601_FULL;
         const im_rect crop{region.left, region.top, static_cast<int>(region.width), static_cast<int>(region.height)};
         const im_rect full{0, 0, panelWidth, panelHeight};
+        // 一次硬件调用完成裁切、缩放和转色，返回后源帧可归还。
         const auto result = improcess(source, destination, {}, crop, full, {}, IM_SYNC);
         if (result != IM_STATUS_SUCCESS)
             throw std::runtime_error(std::string("RGA improcess: ") + imStrError(result));
@@ -396,7 +419,7 @@ CameraFrame captureFrame(V4L2Capture& camera, const volatile std::sig_atomic_t& 
         CameraFrame frame{};
         if (camera.dequeue(frame, 250) != DequeueResult::FrameReady)
             continue;
-        // 让 3A 先收敛，再取一帧。
+        // 等待 25 个有效帧，给自动曝光等 3A 算法留出稳定时间。
         if (!(frame.flags & V4L2_BUF_FLAG_ERROR) && ++valid >= 25)
             return frame;
         camera.requeue(frame.index);
@@ -408,6 +431,7 @@ CaptureConfig captureConfig(const PreviewConfig& preview)
 {
     const bool rga = preview.path == PreviewPath::Rga;
     const auto& crop = preview.crop;
+    // 4:2:0 裁切需要偶数对齐，输出比例与 DSI 面板一致。
     if (preview.seconds < 1 || preview.seconds > 1800 || crop.left < 0 || crop.top < 0 ||
         crop.width == 0 || crop.height == 0 || (crop.left | crop.top | crop.width | crop.height) % 2 ||
         uint64_t(crop.left) + crop.width > 3840 || uint64_t(crop.top) + crop.height > 2160 ||
@@ -415,6 +439,7 @@ CaptureConfig captureConfig(const PreviewConfig& preview)
         throw std::invalid_argument("Preview requires an aligned 9:16 crop within 3840x2160 and a duration of 1..1800 s");
     CaptureConfig config;
     config.device = preview.device;
+    // 直显由 ISP 裁切缩放，RGA 路径先采 4K 再裁切。
     config.width = rga ? 3840 : panelWidth;
     config.height = rga ? 2160 : panelHeight;
     config.useCrop = !rga;
@@ -425,6 +450,7 @@ CaptureConfig captureConfig(const PreviewConfig& preview)
 } // 命名空间
 
 namespace {
+// 作用域退出时先解除扫描引用，再析构 framebuffer。
 struct ResetScanout {
     explicit ResetScanout(DsiOutput& output) : output(output) {}
     ~ResetScanout()
@@ -463,6 +489,7 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
         }
         camera.start();
         auto frame = captureFrame(camera, stopRequested);
+        // 预览统计从预热后的首帧开始。
         start = Clock::now();
         const auto deadline = start + std::chrono::seconds(config.seconds);
         uint32_t scanning = 0;
@@ -475,6 +502,7 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
                     camera.bufferCount());
         while (true) {
             if (captured) {
+                // 无符号差值兼容帧序号回绕，过滤异常的反向跳变。
                 const auto step = frame.sequence - previous;
                 if (step > 1 && step < (uint32_t(1) << 31))
                     gaps += step - 1;
@@ -487,11 +515,12 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
             } else {
                 const bool first = displayed == 0;
                 if (rga) {
+                    // 每轮只写当前未扫描的 RGB 缓冲。
                     auto& target = displayed % 2 ? rgbB : rgbA;
                     const auto processing = Clock::now();
                     processor->render(format, frame, target, displayed % 2, config.crop);
                     rgaTime += std::chrono::duration<double, std::milli>(Clock::now() - processing).count();
-                    camera.requeue(frame.index);
+                    camera.requeue(frame.index); // RGA 已完成源帧读取。
                     const auto submitted = Clock::now();
                     if (first)
                         display.presentRgb(target.id);
@@ -501,6 +530,7 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
                         flipSamples.push_back(std::chrono::duration<double, std::milli>(
                             Clock::now() - submitted).count());
                 } else {
+                    // 同一采集槽位复用其已导入 DRM 的 framebuffer。
                     auto& source = sources[frame.index];
                     if (!source) {
                         source.reset(new FrameBuffer(display.fd()));
@@ -513,17 +543,19 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
                         display.flipNv12(source->id);
                         flipSamples.push_back(std::chrono::duration<double, std::milli>(
                             Clock::now() - submitted).count());
-                        camera.requeue(scanning);
+                        camera.requeue(scanning); // 翻页完成后再归还旧采集槽位。
                     }
                     scanning = frame.index;
                 }
                 ++displayed;
+                // 首帧直接建立扫描，后续帧才计为翻页事件。
                 if (first)
                     display.waitVBlank();
                 else
                     ++flips;
             }
 
+            // 分段等待下一帧，以便及时响应退出信号并限制等待时长。
             bool ready = false;
             unsigned stalled = 0;
             while (!stopRequested && Clock::now() < deadline && !ready && stalled < 4) {
@@ -537,6 +569,7 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
             if (!ready)
                 break;
         }
+        // 直显的最后一帧仍在扫描，先解绑显示再归还。
         display.clear();
         sources.clear();
         if (!rga && displayed)
@@ -544,6 +577,7 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
     }
     const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
     camera.close();
+    // 翻页耗时从提交到完成事件，包含等待刷新的时间。
     for (const auto value : flipSamples)
         flipTime += value;
     std::sort(flipSamples.begin(), flipSamples.end());

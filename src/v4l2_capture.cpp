@@ -1,4 +1,4 @@
-#include "capture/v4l2_capture.hpp"
+#include "v4l2_capture.hpp"
 
 #include <cerrno>
 #include <cstdio>
@@ -32,6 +32,7 @@ void checkedIoctl(int fd, unsigned long request, void* arg, const char* name)
 
 v4l2_buffer makeBuffer(v4l2_plane& plane, uint32_t index = 0)
 {
+    // 使用多平面 API，当前 NV12 布局只占一个内存平面。
     v4l2_buffer buffer{};
     buffer.type = captureType;
     buffer.memory = V4L2_MEMORY_MMAP;
@@ -56,6 +57,7 @@ V4L2Capture::V4L2Capture(const CaptureConfig& config)
         if (!(flags & V4L2_CAP_VIDEO_CAPTURE_MPLANE) || !(flags & V4L2_CAP_STREAMING))
             throw std::runtime_error("Device requires multiplanar streaming capture");
 
+        // 修改设备前保存格式和裁切，供退出时恢复。
         originalFormat_.type = captureType;
         checkedIoctl(fd_, VIDIOC_G_FMT, &originalFormat_, "G_FMT original");
         originalCrop_.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -72,6 +74,7 @@ V4L2Capture::V4L2Capture(const CaptureConfig& config)
             plane = {};
         checkedIoctl(fd_, VIDIOC_S_FMT, &actual, "S_FMT");
         formatSet_ = true;
+        // 读回并校验驱动最终采用的布局。
         checkedIoctl(fd_, VIDIOC_G_FMT, &actual, "G_FMT");
         const auto& image = actual.fmt.pix_mp;
         const auto& plane = image.plane_fmt[0];
@@ -89,6 +92,7 @@ V4L2Capture::V4L2Capture(const CaptureConfig& config)
             if (config.useCrop) {
                 selection.r = config.crop;
             } else {
+                // 未指定裁切时使用完整输入区域。
                 selection.target = V4L2_SEL_TGT_CROP_BOUNDS;
                 checkedIoctl(fd_, VIDIOC_G_SELECTION, &selection, "G_SELECTION bounds");
                 selection.target = V4L2_SEL_TGT_CROP;
@@ -102,6 +106,7 @@ V4L2Capture::V4L2Capture(const CaptureConfig& config)
                 throw std::runtime_error("Driver adjusted the crop rectangle");
         }
 
+        // 由驱动分配采集池，再为每个槽位导出 DMA-BUF。
         v4l2_requestbuffers request{};
         request.type = captureType;
         request.memory = V4L2_MEMORY_MMAP;
@@ -128,6 +133,7 @@ V4L2Capture::V4L2Capture(const CaptureConfig& config)
             buffers_[index].dmaFd = exported.fd;
         }
     } catch (...) {
+        // 构造中途失败时析构函数不会运行，在此回收已申请的资源。
         try { close(); } catch (const std::exception& error) {
             std::fprintf(stderr, "%s\n", error.what());
         }
@@ -154,6 +160,7 @@ void V4L2Capture::start()
 {
     if (fd_ < 0 || streaming_)
         throw std::logic_error("Invalid capture start state");
+    // 开流前把所有槽位交给驱动，供 ISP 写入。
     for (uint32_t index = 0; index < buffers_.size(); ++index)
         queue(index);
     auto type = captureType;
@@ -163,6 +170,7 @@ void V4L2Capture::start()
 
 DequeueResult V4L2Capture::dequeue(CameraFrame& frame, int timeoutMs)
 {
+    // 先等设备可读，再从非阻塞队列取出一帧。
     pollfd event{fd_, POLLIN, 0};
     const int ready = poll(&event, 1, timeoutMs);
     if (ready == 0)
@@ -190,6 +198,7 @@ DequeueResult V4L2Capture::dequeue(CameraFrame& frame, int timeoutMs)
         (!(buffer.flags & V4L2_BUF_FLAG_ERROR) && plane.bytesused - plane.data_offset != format_.sizeImage))
         throw std::runtime_error("Invalid DQBUF payload");
 
+    // Y 从 data_offset 开始，UV 紧跟 stride × height 字节的 Y 数据。
     frame = {buffer.index, buffer.sequence,
              uint64_t(buffer.timestamp.tv_sec) * 1000000 + uint64_t(buffer.timestamp.tv_usec),
              buffer.flags, memory.dmaFd, memory.length, plane.bytesused,
@@ -210,6 +219,7 @@ void V4L2Capture::saveFrame(const CameraFrame& frame, const std::string& path) c
     if (!memory.dequeued || (frame.flags & V4L2_BUF_FLAG_ERROR))
         throw std::logic_error("Cannot save this frame");
 
+    // 保存样帧时映射像素，并用 DMA-BUF 同步包住 CPU 读区间。
     const void* mapped = mmap(nullptr, memory.length, PROT_READ, MAP_SHARED, fd_, memory.offset);
     if (mapped == MAP_FAILED)
         throw std::system_error(errno, std::generic_category(), "mmap");
@@ -218,6 +228,7 @@ void V4L2Capture::saveFrame(const CameraFrame& frame, const std::string& path) c
     if (retryIoctl(memory.dmaFd, DMA_BUF_IOCTL_SYNC, &sync) < 0) {
         failure = errno;
     } else {
+        // 独占创建样帧文件，写入失败时清理不完整的文件。
         const int output = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (output < 0) {
             failure = errno;
@@ -265,6 +276,7 @@ void V4L2Capture::close()
     if (fd_ < 0)
         return;
 
+    // 即使某一步失败，也继续释放其余资源，最后报告首个错误。
     int firstError = 0;
     const auto release = [&](unsigned long request, void* argument) {
         if (retryIoctl(fd_, request, argument) < 0 && !firstError)
@@ -280,6 +292,7 @@ void V4L2Capture::close()
     }
     buffers_.clear();
     if (buffersAllocated_) {
+        // REQBUFS(count=0) 释放队列，之后才能恢复格式。
         v4l2_requestbuffers request{};
         request.type = captureType;
         request.memory = V4L2_MEMORY_MMAP;

@@ -7,6 +7,7 @@
 
 #include <linux/videodev2.h>
 
+// 应用请求的输出尺寸和 ISP 裁切。实际布局由驱动返回。
 struct CaptureConfig {
     std::string device = "/dev/video0";
     uint32_t width = 1920;
@@ -15,30 +16,34 @@ struct CaptureConfig {
     v4l2_rect crop{};
 };
 
+// 整次采集会话共用的 NV12 布局。
 struct CaptureFormat {
     uint32_t width;
     uint32_t height;
-    uint32_t stride;
-    uint32_t sizeImage;
+    uint32_t stride;    // 每行占用的字节数，含对齐填充。
+    uint32_t sizeImage; // 一帧 Y 和 UV 数据的总字节数。
     uint32_t colorspace;
     uint32_t ycbcrEncoding;
     uint32_t quantization;
     uint32_t transferFunction;
 };
 
+// 一次 DQBUF 交付的帧描述，像素仍在驱动分配的缓冲中。
 struct CameraFrame {
-    uint32_t index;
-    uint32_t sequence;
+    uint32_t index;    // 缓冲槽位，跨帧复用。
+    uint32_t sequence; // 驱动帧序号，用来统计序号缺口。
     uint64_t timestampUs;
     uint32_t flags;
-    int dmaFd; // QBUF 或停流后不得继续访问帧。
+    int dmaFd; // 借用采集模块的 fd，帧只能在归还前且流仍有效时访问。
     uint32_t length;
     uint32_t bytesUsed;
-    std::array<uint32_t, 2> offsets;
+    std::array<uint32_t, 2> offsets; // 同一缓冲内 Y 和 UV 的字节偏移。
 };
 
+// Again 表示等待被中断或暂时无帧，调用方可继续取帧。
 enum class DequeueResult { FrameReady, Again, Timeout };
 
+// 管理设备、缓冲队列、导出的 fd 和设备配置恢复。
 class V4L2Capture {
 public:
     explicit V4L2Capture(const CaptureConfig& config);
@@ -51,6 +56,7 @@ public:
     std::size_t bufferCount() const { return buffers_.size(); }
     void start();
     DequeueResult dequeue(CameraFrame& frame, int timeoutMs);
+    // 确认下游已读完后，才把槽位归还给驱动。
     void requeue(uint32_t index);
     void saveFrame(const CameraFrame& frame, const std::string& path) const;
     void stop();
@@ -60,7 +66,7 @@ private:
     struct Buffer {
         int dmaFd = -1;
         uint32_t length = 0;
-        uint32_t offset = 0;
+        uint32_t offset = 0; // 设备 mmap 偏移，与帧内平面偏移独立。
         bool dequeued = false;
     };
 

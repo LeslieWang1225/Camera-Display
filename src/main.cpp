@@ -1,5 +1,5 @@
-#include "capture/v4l2_capture.hpp"
-#include "display/display_preview.hpp"
+#include "display_preview.hpp"
+#include "v4l2_capture.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 namespace {
+// 信号处理函数只置停止标志，由主流程回收资源。
 volatile std::sig_atomic_t stopRequested = 0;
 void requestStop(int) { stopRequested = 1; }
 
@@ -25,6 +26,7 @@ void usage()
 
 uint32_t number(const std::string& value, bool allowZero = false)
 {
+    // 先校验十进制文本，避免无符号转换接受负号。
     if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
         throw std::invalid_argument("Invalid number: " + value);
     const auto parsed = std::stoull(value);
@@ -35,6 +37,7 @@ uint32_t number(const std::string& value, bool allowZero = false)
 
 v4l2_rect cropRect(const std::string& value)
 {
+    // 左、上坐标允许为零，宽、高必须为正数。
     std::istringstream parts(value);
     std::array<uint32_t, 4> fields{};
     for (unsigned index = 0; index < fields.size(); ++index) {
@@ -96,6 +99,7 @@ Options parse(int argc, char** argv)
             throw std::invalid_argument("Unsupported option: " + key + " " + value);
         }
     }
+    // 预览输出由 DSI 模式决定，采集模式可单独设置宽高和帧数。
     if (options.previewMode) {
         if (options.frames || !options.sample.empty() || options.captureSizeSet)
             throw std::invalid_argument("Preview uses the native DSI size; use --duration and --crop");
@@ -127,6 +131,7 @@ int run(const Options& options)
               << "\ncrop=" << crop.left << ',' << crop.top << ',' << crop.width << ',' << crop.height
               << std::endl;
     camera.start();
+    // 存样前留出曝光稳定时间，帧数先达到上限时尝试保存最后一帧。
     const auto sampleReadyAt = Clock::now() + std::chrono::milliseconds(options.seconds == 1 ? 400 : 1000);
     const auto deadline = options.seconds ? Clock::now() + std::chrono::seconds(options.seconds)
                                           : Clock::time_point::max();
@@ -137,6 +142,7 @@ int run(const Options& options)
         const auto now = Clock::now();
         if (now >= deadline)
             break;
+        // 取帧最多等 1.5 秒，也受总运行时长约束。
         const auto waitUntil = std::min(deadline, now + std::chrono::milliseconds(1500));
         const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(waitUntil - now).count();
         CameraFrame frame{};
@@ -144,6 +150,7 @@ int run(const Options& options)
         if (status == DequeueResult::Again)
             continue;
         if (status == DequeueResult::Timeout) {
+            // 总时长到期是正常结束，提前无帧才计入超时。
             if (Clock::now() < deadline) {
                 ++timeouts;
                 break;
@@ -176,6 +183,7 @@ int run(const Options& options)
         camera.requeue(frame.index);
     }
     camera.close();
+    // N 帧对应 N-1 个间隔，使用驱动时间戳计算采集帧率。
     const auto fps = last > first && received > 1 ? (received - 1) * 1000000.0 / (last - first) : 0.0;
     std::cout << "frames=" << received << " sequence_gaps=" << gaps << " error_frames=" << errors
               << " timeouts=" << timeouts << " fps=" << std::fixed << std::setprecision(2) << fps

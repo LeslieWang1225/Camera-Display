@@ -8,6 +8,7 @@ target=/tmp/course-camera
 program="$build_dir/camera_app"
 test -x "$program"
 
+# 读取设备树型号，确认 ADB 序列号对应目标开发板。
 model=$("$adb_bin" -s "$serial" shell 'tr -d "\000\r\n" </sys/firmware/devicetree/base/model')
 if [ "$model" != "Alientek ATK-DLRK3568 Board" ]; then
     printf '设备型号不匹配：%s\n' "$model" >&2
@@ -23,6 +24,7 @@ esac
 case "$staged" in
     *[!a-zA-Z0-9_./-]*) exit 1 ;;
 esac
+# 中途失败时清理暂存文件。
 trap '"$adb_bin" -s "$serial" shell "rm -f $staged" >/dev/null 2>&1 || true' EXIT
 "$adb_bin" -s "$serial" push "$program" "$staged"
 "$adb_bin" -s "$serial" shell "chmod 755 $staged && mv -f $staged $target/camera_app"
