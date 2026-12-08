@@ -1,0 +1,25 @@
+# 本地计划与调试探针
+/01_课设项目总体设计与实施计划.md
+/02_课设与大项目衔接方案.md
+/src/display/display_probe_main.cpp
+/tools/rga_offline_probe.cpp
+/imx415_*.png
+*.nv12
+
+# 构建与运行产物
+/build/
+/build-*/
+/cmake-build-*/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/compile_commands.json
+/Makefile
+/camera_app
+/camera_display_once
+/camera_display_stream
+/rga_offline_probe
+*.dtb
+*.o
+*.a
+*.log
