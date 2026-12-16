@@ -4,12 +4,13 @@
 #include "preview_worker.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
-#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <poll.h>
 #include <stdexcept>
 #include <system_error>
@@ -485,23 +486,33 @@ private:
     std::array<Target, 2> targets_;
 };
 
+struct CpuScaleMap {
+    explicit CpuScaleMap(const v4l2_rect& crop)
+    {
+        for (uint32_t x = 0; x < panelWidth; ++x)
+            columns[x] = (2 * x + 1) * crop.width / (2 * panelWidth);
+        for (uint32_t y = 0; y < panelHeight; ++y)
+            rows[y] = (2 * y + 1) * crop.height / (2 * panelHeight);
+    }
+
+    std::array<uint32_t, panelWidth> columns;
+    std::array<uint32_t, panelHeight> rows;
+};
+
 void scaleNv12ToXrgb(const std::vector<uint8_t>& source, const v4l2_rect& crop,
-                     uint8_t* target, uint32_t pitch)
+                     const CpuScaleMap& scale, uint8_t* target, uint32_t pitch)
 {
     const auto* chroma = source.data() + size_t(crop.width) * crop.height;
-    std::array<uint32_t, panelWidth> columns;
-    for (uint32_t x = 0; x < panelWidth; ++x)
-        columns[x] = (2 * x + 1) * crop.width / (2 * panelWidth);
 
     const auto channel = [](int value) {
         return static_cast<uint8_t>(std::clamp((value + 128) / 256, 0, 255));
     };
     for (uint32_t y = 0; y < panelHeight; ++y) {
-        const auto sourceY = (2 * y + 1) * crop.height / (2 * panelHeight);
+        const auto sourceY = scale.rows[y];
         const auto* lumaRow = source.data() + size_t(sourceY) * crop.width;
         const auto* chromaRow = chroma + size_t(sourceY / 2) * crop.width;
         auto* output = target + size_t(y) * pitch;
-        for (const auto sourceX : columns) {
+        for (const auto sourceX : scale.columns) {
             // 最近邻缩放并按 BT.601 全范围转色。XRGB8888 按小端字节序写入。
             const int luma = lumaRow[sourceX] * 256;
             const auto uv = sourceX & ~1u;
@@ -614,6 +625,7 @@ void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopReq
         ResetScanout reset(display);
         std::unique_ptr<RgaProcessor> processor;
         std::vector<uint8_t> cpuCrop;
+        std::optional<CpuScaleMap> cpuScale;
         if (!direct) {
             const auto fourcc = rotateNv12 ? DRM_FORMAT_NV12 : DRM_FORMAT_XRGB8888;
             targetA.allocateLinear(panelWidth, panelHeight, fourcc);
@@ -626,6 +638,7 @@ void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopReq
                 targetA.pixels = targetA.mapPixels();
                 targetB.pixels = targetB.mapPixels();
                 cpuCrop.resize(size_t(config.crop.width) * config.crop.height * 3 / 2);
+                cpuScale.emplace(config.crop);
             }
         }
         camera.start();
@@ -679,7 +692,7 @@ void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopReq
                     processor->render(format, frame, target, displayed % 2, config);
                 } else {
                     camera.copyNv12Crop(frame, config.crop, cpuCrop);
-                    scaleNv12ToXrgb(cpuCrop, config.crop, target.pixels, target.pitch);
+                    scaleNv12ToXrgb(cpuCrop, config.crop, *cpuScale, target.pixels, target.pitch);
                 }
                 processingTime += std::chrono::duration<double, std::milli>(Clock::now() - processing).count();
                 if (rga)
