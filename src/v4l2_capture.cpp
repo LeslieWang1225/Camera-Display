@@ -111,7 +111,7 @@ V4L2Capture::V4L2Capture(const CaptureConfig& config)
         v4l2_requestbuffers request{};
         request.type = captureType;
         request.memory = V4L2_MEMORY_MMAP;
-        request.count = 4;
+        request.count = config.bufferCount;
         checkedIoctl(fd_, VIDIOC_REQBUFS, &request, "REQBUFS");
         buffersAllocated_ = true;
         if (request.count < 2)

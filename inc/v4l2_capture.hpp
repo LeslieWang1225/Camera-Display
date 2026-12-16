@@ -12,6 +12,7 @@ struct CaptureConfig {
     std::string device = "/dev/video0";
     uint32_t width = 1920;
     uint32_t height = 1080;
+    uint32_t bufferCount = 4;
     bool useCrop = false;
     v4l2_rect crop{};
 };

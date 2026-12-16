@@ -1,5 +1,7 @@
 #include "display_preview.hpp"
-#include "v4l2_capture.hpp"
+#include "preview_osd.hpp"
+#include "pipeline_profile.hpp"
+#include "preview_worker.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -77,22 +79,27 @@ struct FrameBuffer {
                             handles, pitches, offsets, &id, 0) == 0, "NV12 ADDFB2");
     }
 
-    void allocateRgb()
+    void allocateLinear(uint32_t width = panelWidth, uint32_t height = panelHeight,
+                     uint32_t format = DRM_FORMAT_XRGB8888)
     {
         // 由 DRM 分配线性显示缓冲，行跨度以返回的 pitch 为准。
         drm_mode_create_dumb dumb{};
-        dumb.width = panelWidth;
-        dumb.height = panelHeight;
-        dumb.bpp = 32;
+        dumb.width = width;
+        const bool nv12 = format == DRM_FORMAT_NV12;
+        dumb.height = nv12 ? height + height / 2 : height;
+        dumb.bpp = nv12 ? 8 : 32;
         check(drmIoctl(drm, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) == 0, "CREATE_DUMB");
         handle = dumb.handle;
         pitch = dumb.pitch;
         size = dumb.size;
-        const uint32_t handles[4] = {handle};
-        const uint32_t pitches[4] = {pitch};
-        const uint32_t offsets[4] = {};
-        check(drmModeAddFB2(drm, panelWidth, panelHeight, DRM_FORMAT_XRGB8888,
-                            handles, pitches, offsets, &id, 0) == 0, "RGB ADDFB2");
+        // NV12 两个分量共用一块缓冲，UV 紧随完整 Y 平面。
+        if (size < uint64_t(pitch) * dumb.height || (nv12 && (pitch < width || pitch % 4)))
+            throw std::runtime_error("Invalid DRM linear layout");
+        const uint32_t handles[4] = {handle, nv12 ? handle : 0};
+        const uint32_t pitches[4] = {pitch, nv12 ? pitch : 0};
+        const uint32_t offsets[4] = {0, nv12 ? pitch * height : 0};
+        check(drmModeAddFB2(drm, width, height, format,
+                            handles, pitches, offsets, &id, 0) == 0, "Linear ADDFB2");
     }
 
     uint8_t* mapPixels() const
@@ -141,8 +148,8 @@ uint32_t propertyId(int drm, const drmModeObjectProperties& properties, const ch
 // 管理 DSI 显示模式、图层、翻页和退出恢复。
 class DsiOutput {
 public:
-    explicit DsiOutput(const std::string& device)
-        : card_(open(device.c_str(), O_RDWR | O_CLOEXEC)), background_(card_.value)
+    DsiOutput(const std::string& device, const PreviewOsd& statusBar)
+        : statusBar_(statusBar), card_(open(device.c_str(), O_RDWR | O_CLOEXEC)), background_(card_.value)
     {
         check(drmSetMaster(card_.value) == 0, "DRM master");
         check(drmSetClientCap(card_.value, DRM_CLIENT_CAP_ATOMIC, 1) == 0, "Atomic DRM capability");
@@ -192,18 +199,19 @@ public:
 
     int fd() const { return card_.value; }
 
-    void presentNv12(uint32_t fb)
+    void presentOverlay(uint32_t fb, bool nv12, uint32_t osd)
     {
         // 若 CRTC 尚未运行在目标模式，先用背景建立扫描时序。
         if (!previous_.mode_valid || previous_.width != panelWidth || previous_.height != panelHeight) {
-            background_.allocateRgb();
+            background_.allocateLinear();
             background_.clear();
             setMode(background_.id);
         }
-        selectNv12Plane();
-        setPlane(fb, V4L2_COLORSPACE_JPEG);
+        selectPlanes(nv12 ? DRM_FORMAT_NV12 : DRM_FORMAT_XRGB8888, osd != 0);
+        setPlane(fb, osd);
         activePlane_ = true;
-        std::printf("NV12 framebuffer=%u plane=%u color_space=BT.601-full\n", fb, plane_);
+        std::printf("video_plane=%u osd_plane=%u framebuffer=%u color_space=%s\n",
+                    plane_, osdPlane_, fb, nv12 ? "BT.601-full" : "RGB");
     }
 
     void presentRgb(uint32_t fb)
@@ -212,17 +220,23 @@ public:
         std::printf("XR24 framebuffer=%u primary scanout\n", fb);
     }
 
-    void flipNv12(uint32_t fb)
+    void flipOverlay(uint32_t fb, uint32_t osd, PipelineProfile& commit, PipelineProfile& wait)
     {
         // 首帧已设定图层位置和大小，后续只更新 FB_ID。
         std::unique_ptr<drmModeAtomicReq, decltype(&drmModeAtomicFree)> request(
             drmModeAtomicAlloc(), drmModeAtomicFree);
         check(activePlane_ && request, "Allocate overlay flip");
         check(drmModeAtomicAddProperty(request.get(), plane_, planeFbProperty_, fb) >= 0, "Set overlay FB_ID");
+        if (osd)
+            check(drmModeAtomicAddProperty(request.get(), osdPlane_, primary_[0].id, osd) >= 0, "Set OSD FB_ID");
         flipDone_ = false;
+        const auto submitted = ProfileClock::now();
         check(drmModeAtomicCommit(card_.value, request.get(),
               DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK, &flipDone_) == 0, "Submit overlay flip");
+        const auto committed = ProfileClock::now();
+        commit.add(profileMs(submitted, committed));
         waitFlip(flipDone_);
+        wait.add(profileMs(committed, ProfileClock::now()));
     }
 
     void flipRgb(uint32_t fb)
@@ -250,7 +264,7 @@ public:
     {
         // 先解绑相机图层，再恢复进入预览前的显示状态。
         if (activePlane_) {
-            setPlane(0, oldColor_);
+            setPlane(0, 0);
             activePlane_ = false;
         }
         if (modeChanged_) {
@@ -296,18 +310,16 @@ private:
         modeChanged_ = true;
     }
 
-    void selectNv12Plane()
+    void selectPlanes(uint32_t format, bool osd)
     {
-        // 查找可绑定当前 CRTC、支持 NV12 且空闲的 overlay。
         std::unique_ptr<drmModePlaneRes, decltype(&drmModeFreePlaneResources)> planes(
             drmModeGetPlaneResources(card_.value), drmModeFreePlaneResources);
         check(planes != nullptr, "DRM planes");
         for (uint32_t index = 0; index < planes->count_planes; ++index) {
             std::unique_ptr<drmModePlane, decltype(&drmModeFreePlane)> plane(
                 drmModeGetPlane(card_.value, planes->planes[index]), drmModeFreePlane);
-            if (!plane || plane->crtc_id || !(plane->possible_crtcs & (1U << crtcIndex_)) ||
-                std::find(plane->formats, plane->formats + plane->count_formats, DRM_FORMAT_NV12)
-                    == plane->formats + plane->count_formats)
+            if (!plane || !(plane->possible_crtcs & (1U << crtcIndex_)) ||
+                (plane->crtc_id && plane->crtc_id != crtc_))
                 continue;
             std::unique_ptr<drmModeObjectProperties, decltype(&drmModeFreeObjectProperties)> properties(
                 drmModeObjectGetProperties(card_.value, plane->plane_id, DRM_MODE_OBJECT_PLANE),
@@ -315,17 +327,28 @@ private:
             check(properties != nullptr, "DRM plane properties");
             uint64_t type = 0;
             propertyId(card_.value, *properties, "type", &type);
-            if (type != DRM_PLANE_TYPE_OVERLAY)
-                continue;
-            plane_ = plane->plane_id;
-            planeFbProperty_ = propertyId(card_.value, *properties, "FB_ID");
-            propertyId(card_.value, *properties, "COLOR_SPACE", &oldColor_);
-            return;
+            const auto supports = [&](uint32_t fourcc) {
+                const auto end = plane->formats + plane->count_formats;
+                return std::find(plane->formats, end, fourcc) != end;
+            };
+            if (!plane_ && type == DRM_PLANE_TYPE_OVERLAY && !plane->crtc_id && supports(format)) {
+                plane_ = plane->plane_id;
+                planeFbProperty_ = propertyId(card_.value, *properties, "FB_ID");
+                if (format == DRM_FORMAT_NV12)
+                    colorProperty_ = propertyId(card_.value, *properties, "COLOR_SPACE", &oldColor_);
+                if (osd)
+                    propertyId(card_.value, *properties, "zpos", &videoZ_);
+            } else if (osd && type == DRM_PLANE_TYPE_PRIMARY && supports(DRM_FORMAT_ARGB8888)) {
+                osdPlane_ = plane->plane_id;
+                for (auto& prop : primary_)
+                    prop.id = propertyId(card_.value, *properties, prop.name, &prop.saved);
+            }
         }
-        throw std::runtime_error("No free NV12 overlay can drive DSI");
+        if (!plane_ || (osd && !osdPlane_))
+            throw std::runtime_error("DSI requires a free video overlay and ARGB primary for OSD");
     }
 
-    void setPlane(uint32_t fb, uint64_t color)
+    void setPlane(uint32_t fb, uint32_t osd, bool restorePrimary = true)
     {
         std::unique_ptr<drmModeAtomicReq, decltype(&drmModeAtomicFree)> request(
             drmModeAtomicAlloc(), drmModeAtomicFree);
@@ -339,9 +362,9 @@ private:
         };
         add("FB_ID", fb);
         add("CRTC_ID", fb ? crtc_ : 0);
-        add("COLOR_SPACE", color);
+        if (colorProperty_)
+            add("COLOR_SPACE", fb ? uint64_t(V4L2_COLORSPACE_JPEG) : oldColor_);
         if (fb) {
-            // 源矩形使用 16.16 定点坐标，屏幕目标矩形使用像素。
             add("SRC_X", 0);
             add("SRC_Y", 0);
             add("SRC_W", panelWidth << 16);
@@ -351,9 +374,42 @@ private:
             add("CRTC_W", panelWidth);
             add("CRTC_H", panelHeight);
         }
-        check(drmModeAtomicCommit(card_.value, request.get(), 0, nullptr) == 0, "Commit NV12 overlay");
+        if (osdPlane_) {
+            const auto w = statusBar_.width, h = statusBar_.height;
+            const auto left = w == panelWidth ? 0 : (w > h ? 24 : panelWidth - w - 24);
+            const auto top = h == panelHeight ? 0u : 24u;
+            const uint64_t values[] = {osd, crtc_, 0, 0, w << 16, h << 16,
+                                       left, top, w, h, videoZ_ + 1};
+            for (size_t i = 0; i < primary_.size(); ++i) {
+                const auto& prop = primary_[i];
+                const auto value = osd ? values[i] : (!restorePrimary && i < 2 ? 0 : prop.saved);
+                check(drmModeAtomicAddProperty(request.get(), osdPlane_, prop.id, value) >= 0, prop.name);
+            }
+        }
+        if (fb && osd)
+            check(drmModeAtomicCommit(card_.value, request.get(), DRM_MODE_ATOMIC_TEST_ONLY, nullptr) == 0,
+                  "Check DRM video and OSD planes");
+        const auto result = drmModeAtomicCommit(card_.value, request.get(), 0, nullptr);
+        // BSP 首次替换开机 Logo 后可能已销毁旧 framebuffer。
+        if (result && (errno == ENOENT || errno == EINVAL) && !fb && osdPlane_ && restorePrimary && primary_[0].saved) {
+            std::fprintf(stderr, "Could not restore original framebuffer, detaching OSD\n");
+            return setPlane(0, 0, false);
+        }
+        check(result == 0, "Commit DRM planes");
     }
 
+    struct Property {
+        const char* name;
+        uint32_t id = 0;
+        uint64_t saved = 0;
+    };
+    std::array<Property, 11> primary_{{
+        {"FB_ID"}, {"CRTC_ID"}, {"SRC_X"}, {"SRC_Y"}, {"SRC_W"}, {"SRC_H"},
+        {"CRTC_X"}, {"CRTC_Y"}, {"CRTC_W"}, {"CRTC_H"}, {"zpos"}
+    }};
+    uint32_t osdPlane_ = 0, colorProperty_ = 0;
+    uint64_t videoZ_ = 0;
+    const PreviewOsd& statusBar_;
     File card_;
     FrameBuffer background_;
     drmModeCrtc previous_{};
@@ -377,7 +433,7 @@ public:
     explicit RgaProcessor(std::size_t bufferCount) : sources_(bufferCount) {}
 
     void render(const CaptureFormat& format, const CameraFrame& frame,
-                const FrameBuffer& target, unsigned targetIndex, const v4l2_rect& region)
+                const FrameBuffer& target, unsigned targetIndex, const PreviewConfig& preview)
     {
         // RGA 按连续 NV12 的默认布局寻址，要求 Y 从 fd 的起点开始。
         if (frame.offsets[0] != 0 || frame.offsets[1] != format.stride * format.height)
@@ -386,26 +442,35 @@ public:
         if (!input)
             input.reset(new RgaHandle(importbuffer_fd(frame.dmaFd, format.stride, format.height,
                                                      RK_FORMAT_YCbCr_420_SP)));
+        const bool nv12 = preview.path == PreviewPath::Portrait;
+        const int targetFormat = nv12 ? RK_FORMAT_YCbCr_420_SP : RK_FORMAT_BGRX_8888;
+        const uint32_t stride = nv12 ? target.pitch : target.pitch / 4;
         auto& output = targets_.at(targetIndex);
         if (!output.handle) {
             // 将 DRM 目标导出给 RGA，RGA 直接写入待显示缓冲。
             int fd = -1;
             check(drmPrimeHandleToFD(target.drm, target.handle, DRM_CLOEXEC | DRM_RDWR, &fd) == 0,
-                  "RGB PRIME export");
+                  "Display PRIME export");
             output.fd.reset(new File(fd));
             // DRM pitch 以字节计，RGA 的 RGB 行跨度以像素计。
             output.handle.reset(new RgaHandle(importbuffer_fd(
-                fd, target.pitch / 4, panelHeight, RK_FORMAT_BGRX_8888)));
+                fd, stride, panelHeight, targetFormat)));
         }
         auto source = wrapbuffer_handle(input->value, format.width, format.height,
                                         RK_FORMAT_YCbCr_420_SP, format.stride, format.height);
         auto destination = wrapbuffer_handle(output.handle->value, panelWidth, panelHeight,
-                                             RK_FORMAT_BGRX_8888, target.pitch / 4, panelHeight);
-        destination.color_space_mode = IM_YUV_TO_RGB_BT601_FULL;
-        const im_rect crop{region.left, region.top, static_cast<int>(region.width), static_cast<int>(region.height)};
+                                             targetFormat, stride, panelHeight);
+        if (!nv12)
+            destination.color_space_mode = IM_YUV_TO_RGB_BT601_FULL;
+        const auto& region = preview.crop;
+        const bool portrait = preview.isPortrait();
+        const im_rect crop = portrait
+            ? im_rect{0, 0, static_cast<int>(format.width), static_cast<int>(format.height)}
+            : im_rect{region.left, region.top, static_cast<int>(region.width), static_cast<int>(region.height)};
         const im_rect full{0, 0, panelWidth, panelHeight};
-        // 一次硬件调用完成裁切、缩放和转色，返回后源帧可归还。
-        const auto result = improcess(source, destination, {}, crop, full, {}, IM_SYNC);
+        // 固定机位下场景顶部在原图右侧，竖屏逆时针旋转 90°。
+        const auto usage = IM_SYNC | (portrait ? IM_HAL_TRANSFORM_ROT_270 : 0);
+        const auto result = improcess(source, destination, {}, crop, full, {}, usage);
         if (result != IM_STATUS_SUCCESS)
             throw std::runtime_error(std::string("RGA improcess: ") + imStrError(result));
     }
@@ -451,7 +516,7 @@ void scaleNv12ToXrgb(const std::vector<uint8_t>& source, const v4l2_rect& crop,
     }
 }
 
-CameraFrame captureFrame(V4L2Capture& camera, const volatile std::sig_atomic_t& stopRequested)
+CameraFrame captureFrame(V4L2Capture& camera, const std::atomic<bool>& stopRequested)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     unsigned valid = 0;
@@ -470,18 +535,29 @@ CameraFrame captureFrame(V4L2Capture& camera, const volatile std::sig_atomic_t& 
 CaptureConfig captureConfig(const PreviewConfig& preview)
 {
     const bool direct = preview.path == PreviewPath::Nv12;
-    const auto& crop = preview.crop;
-    // 4:2:0 裁切需要偶数对齐，输出比例与 DSI 面板一致。
-    if (preview.seconds < 1 || preview.seconds > 1800 || crop.left < 0 || crop.top < 0 ||
-        crop.width == 0 || crop.height == 0 || (crop.left | crop.top | crop.width | crop.height) % 2 ||
-        uint64_t(crop.left) + crop.width > 3840 || uint64_t(crop.top) + crop.height > 2160 ||
-        uint64_t(crop.width) * panelHeight != uint64_t(crop.height) * panelWidth)
-        throw std::invalid_argument("Preview requires an aligned 9:16 crop within 3840x2160 and a duration of 1..1800 s");
+    if (preview.seconds < 1 || preview.seconds > 1800)
+        throw std::invalid_argument("Preview duration must be 1..1800 s");
     CaptureConfig config;
     config.device = preview.device;
-    // 直显由 ISP 裁切缩放，其余路径先采 4K 再处理。
-    config.width = direct ? panelWidth : 3840;
-    config.height = direct ? panelHeight : 2160;
+    // 竖屏由 ISP 全视野缩至 1080p，横屏沿用原采集配置。
+    if (preview.isPortrait()) {
+        config.width = panelHeight;
+        config.height = panelWidth;
+    } else {
+        const auto& crop = preview.crop;
+        if (crop.left < 0 || crop.top < 0 || !crop.width || !crop.height ||
+            (crop.left | crop.top | crop.width | crop.height) % 2 ||
+            uint64_t(crop.left) + crop.width > 3840 || uint64_t(crop.top) + crop.height > 2160 ||
+            uint64_t(crop.width) * panelHeight != uint64_t(crop.height) * panelWidth)
+            throw std::invalid_argument("Preview requires an aligned 9:16 crop within 3840x2160");
+        config.width = direct ? panelWidth : 3840;
+        config.height = direct ? panelHeight : 2160;
+    }
+    // 直显叠加时给首帧合成留一槽，异步再容纳待显示帧。
+    if (preview.async)
+        config.bufferCount = 6;
+    else if (direct && preview.osd)
+        config.bufferCount = 5;
     config.useCrop = direct;
     config.crop = preview.crop;
     return config;
@@ -504,124 +580,195 @@ struct ResetScanout {
 
 } // 命名空间
 
-void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t& stopRequested)
+void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopRequested)
 {
     using Clock = std::chrono::steady_clock;
     const bool direct = config.path == PreviewPath::Nv12;
-    const bool rga = config.path == PreviewPath::Rga;
+    const bool portrait = config.isPortrait();
+    const bool rotateNv12 = config.path == PreviewPath::Portrait;
+    const bool rga = portrait || config.path == PreviewPath::Rga;
     V4L2Capture camera(captureConfig(config));
-    DsiOutput display(config.drmDevice);
+    const bool boxes = config.yolo && !(std::getenv("COURSE_PROFILE") && std::getenv("COURSE_PROFILE_NO_BOXES"));
+    PipelineProfile queue, osdProfile, rgaProfile, commit, flipWait, endToEnd, service;
+    PreviewOsd statusBar(direct ? "NV12" : (rga ? "RGA" : "CPU"), config.async, portrait, boxes);
+    DsiOutput display(config.drmDevice, statusBar);
     uint32_t captured = 0, displayed = 0, flips = 0, errors = 0, timeouts = 0, previous = 0;
-    uint64_t gaps = 0;
+    uint64_t gaps = 0, firstTimestamp = 0, lastTimestamp = 0;
+    uint32_t skipped = 0, osdUpdates = 0;
     double processingTime = 0, flipTime = 0;
     std::vector<double> flipSamples;
     auto start = Clock::now();
     {
         // 异常时先停扫描，再释放 framebuffer，最后销毁采集对象。
         std::vector<std::unique_ptr<FrameBuffer>> sources(camera.bufferCount());
-        FrameBuffer rgbA(display.fd());
-        FrameBuffer rgbB(display.fd());
+        FrameBuffer targetA(display.fd());
+        FrameBuffer targetB(display.fd());
+        FrameBuffer osdA(display.fd()), osdB(display.fd());
+        if (config.osd) {
+            for (auto* buffer : {&osdA, &osdB}) {
+                buffer->allocateLinear(statusBar.width, statusBar.height, DRM_FORMAT_ARGB8888);
+                buffer->pixels = buffer->mapPixels();
+            }
+            statusBar.prepare(osdA.pixels, osdA.pitch);
+        }
         ResetScanout reset(display);
         std::unique_ptr<RgaProcessor> processor;
         std::vector<uint8_t> cpuCrop;
         if (!direct) {
-            rgbA.allocateRgb();
-            rgbB.allocateRgb();
+            const auto fourcc = rotateNv12 ? DRM_FORMAT_NV12 : DRM_FORMAT_XRGB8888;
+            targetA.allocateLinear(panelWidth, panelHeight, fourcc);
+            targetB.allocateLinear(panelWidth, panelHeight, fourcc);
+            std::printf("target=%s pitch=%u bytes=%llu\n", rotateNv12 ? "NV12" : "XR24",
+                        targetA.pitch, static_cast<unsigned long long>(targetA.size));
             if (rga) {
                 processor.reset(new RgaProcessor(camera.bufferCount()));
             } else {
-                rgbA.pixels = rgbA.mapPixels();
-                rgbB.pixels = rgbB.mapPixels();
+                targetA.pixels = targetA.mapPixels();
+                targetB.pixels = targetB.mapPixels();
                 cpuCrop.resize(size_t(config.crop.width) * config.crop.height * 3 / 2);
             }
         }
         camera.start();
-        auto frame = captureFrame(camera, stopRequested);
+#ifdef COURSE_WITH_YOLO
+        YoloDetector detector;
+        if (config.yolo)
+            detector.start();
+#endif
+        auto acquired = captureFrame(camera, stopRequested);
         // 预览统计从预热后的首帧开始。
         start = Clock::now();
         const auto deadline = start + std::chrono::seconds(config.seconds);
         uint32_t scanning = 0;
         const auto& format = camera.format();
+        const auto& region = portrait ? camera.crop() : config.crop;
         std::printf("mode=preview path=%s device=%s drm=%s crop=%d,%d,%u,%u\n",
-                    direct ? "nv12" : (rga ? "rga" : "cpu"), config.device.c_str(), config.drmDevice.c_str(),
-                    config.crop.left, config.crop.top, config.crop.width, config.crop.height);
+                    portrait ? (rotateNv12 ? "portrait" : "portrait-rgb") : (direct ? "nv12" : (rga ? "rga" : "cpu")),
+                    config.device.c_str(), config.drmDevice.c_str(),
+                    region.left, region.top, region.width, region.height);
         std::printf("Source NV12 %ux%u stride=%u Y=%u UV=%u buffers=%zu\n",
-                    format.width, format.height, format.stride, frame.offsets[0], frame.offsets[1],
+                    format.width, format.height, format.stride, acquired.offsets[0], acquired.offsets[1],
                     camera.bufferCount());
+        std::printf("async=%d osd=%d\n", config.async, config.osd);
+        auto dequeued = Clock::now();
+        firstTimestamp = acquired.timestampUs;
+        Detections results;
+        const Detections emptyResults;
+        PreviewWorker worker(camera, config.async, [&](const PreviewFrame& next) {
+            const auto& frame = next.frame;
+            const auto started = Clock::now();
+            queue.add(profileMs(next.dequeued, started));
+            worker.stage(PreviewWorker::Osd);
+            uint32_t fb = 0, osd = 0;
+            if (config.osd) {
+                auto& target = osdUpdates % 2 ? osdB : osdA;
+#ifdef COURSE_WITH_YOLO
+                if (config.yolo)
+                    detector.read(results);
+#endif
+                if (statusBar.update(target.pixels, target.pitch, next.captured, displayed, next.skipped, boxes ? results : emptyResults)) {
+                    osd = target.id;
+                    ++osdUpdates;
+                }
+            }
+            osdProfile.add(profileMs(started, Clock::now()));
+            worker.stage(PreviewWorker::Rga);
+            if (!direct) {
+                auto& target = displayed % 2 ? targetB : targetA;
+                const auto processing = Clock::now();
+                if (rga) {
+                    processor->render(format, frame, target, displayed % 2, config);
+                } else {
+                    camera.copyNv12Crop(frame, config.crop, cpuCrop);
+                    scaleNv12ToXrgb(cpuCrop, config.crop, target.pixels, target.pitch);
+                }
+                processingTime += std::chrono::duration<double, std::milli>(Clock::now() - processing).count();
+                if (rga)
+                    rgaProfile.add(profileMs(processing, Clock::now()));
+                worker.release(frame.index);
+                fb = target.id;
+            } else {
+                auto& source = sources[frame.index];
+                if (!source) {
+                    source.reset(new FrameBuffer(display.fd()));
+                    source->importNv12(format, frame);
+                }
+                fb = source->id;
+            }
+
+            // 状态条和视频在同一次原子提交中更新。
+            worker.stage(PreviewWorker::Flip);
+            const bool overlay = direct || portrait || config.osd;
+            if (!displayed) {
+                if (overlay)
+                    display.presentOverlay(fb, direct || rotateNv12, osd);
+                else
+                    display.presentRgb(fb);
+                display.waitVBlank();
+            } else {
+                const auto submitted = Clock::now();
+                if (overlay)
+                    display.flipOverlay(fb, osd, commit, flipWait);
+                else
+                    display.flipRgb(fb);
+                flipSamples.push_back(std::chrono::duration<double, std::milli>(
+                    Clock::now() - submitted).count());
+                ++flips;
+                if (direct)
+                    worker.release(scanning);
+            }
+            scanning = frame.index;
+            const auto finished = Clock::now();
+            endToEnd.add(profileMs(next.dequeued, finished));
+            service.add(profileMs(started, finished));
+            worker.stage(PreviewWorker::Idle);
+            ++displayed;
+        });
         while (true) {
             if (captured) {
-                // 无符号差值兼容帧序号回绕，过滤异常的反向跳变。
-                const auto step = frame.sequence - previous;
-                if (step > 1 && step < (uint32_t(1) << 31))
+                const auto step = acquired.sequence - previous;
+                if (step > 1 && step < (uint32_t(1) << 31)) {
+                    if (!gaps)
+                        std::fprintf(stderr, "Capture gap after %u frames: sequence %u -> %u\n",
+                                     captured, previous, acquired.sequence);
                     gaps += step - 1;
-            }
-            previous = frame.sequence;
-            ++captured;
-            if (frame.flags & V4L2_BUF_FLAG_ERROR) {
-                ++errors;
-                camera.requeue(frame.index);
-            } else {
-                const bool first = displayed == 0;
-                if (!direct) {
-                    // 每轮只写当前未扫描的 RGB 缓冲。
-                    auto& target = displayed % 2 ? rgbB : rgbA;
-                    const auto processing = Clock::now();
-                    if (rga) {
-                        processor->render(format, frame, target, displayed % 2, config.crop);
-                    } else {
-                        camera.copyNv12Crop(frame, config.crop, cpuCrop);
-                        scaleNv12ToXrgb(cpuCrop, config.crop, target.pixels, target.pitch);
-                    }
-                    processingTime += std::chrono::duration<double, std::milli>(Clock::now() - processing).count();
-                    camera.requeue(frame.index);
-                    const auto submitted = Clock::now();
-                    if (first)
-                        display.presentRgb(target.id);
-                    else
-                        display.flipRgb(target.id);
-                    if (!first)
-                        flipSamples.push_back(std::chrono::duration<double, std::milli>(
-                            Clock::now() - submitted).count());
-                } else {
-                    // 同一采集槽位复用其已导入 DRM 的 framebuffer。
-                    auto& source = sources[frame.index];
-                    if (!source) {
-                        source.reset(new FrameBuffer(display.fd()));
-                        source->importNv12(format, frame);
-                    }
-                    const auto submitted = Clock::now();
-                    if (first) {
-                        display.presentNv12(source->id);
-                    } else {
-                        display.flipNv12(source->id);
-                        flipSamples.push_back(std::chrono::duration<double, std::milli>(
-                            Clock::now() - submitted).count());
-                        camera.requeue(scanning); // 翻页完成后再归还旧采集槽位。
-                    }
-                    scanning = frame.index;
                 }
-                ++displayed;
-                // 首帧直接建立扫描，后续帧才计为翻页事件。
-                if (first)
-                    display.waitVBlank();
-                else
-                    ++flips;
+            }
+            previous = acquired.sequence;
+            lastTimestamp = acquired.timestampUs;
+            ++captured;
+            if (acquired.flags & V4L2_BUF_FLAG_ERROR) {
+                ++errors;
+                camera.requeue(acquired.index);
+            } else {
+                worker.submit(acquired, captured, dequeued);
             }
 
             // 分段等待下一帧，以便及时响应退出信号并限制等待时长。
             bool ready = false;
             unsigned stalled = 0;
             while (!stopRequested && Clock::now() < deadline && !ready && stalled < 4) {
-                const auto status = camera.dequeue(frame, 250);
+                const auto status = camera.dequeue(acquired, 250);
                 if (status == DequeueResult::Timeout && Clock::now() < deadline) {
                     ++stalled;
                     ++timeouts;
                 }
                 ready = status == DequeueResult::FrameReady;
+                if (ready)
+                    dequeued = Clock::now();
             }
             if (!ready)
                 break;
         }
+        skipped = worker.finish();
+        if (endToEnd.enabled) {
+            const auto& drops = worker.dropsDuring();
+            std::printf("profile drops_at_replace idle=%u osd=%u rga=%u flip=%u boxes=%d\n",
+                        drops[0], drops[1], drops[2], drops[3], boxes);
+        }
+#ifdef COURSE_WITH_YOLO
+        if (config.yolo)
+            detector.finish();
+#endif
         // 直显的最后一帧仍在扫描，先解绑显示再归还。
         display.clear();
         sources.clear();
@@ -630,18 +777,31 @@ void displayStream(const PreviewConfig& config, const volatile std::sig_atomic_t
     }
     const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
     camera.close();
+    queue.print("main_queue");
+    osdProfile.print("main_osd");
+    rgaProfile.print("main_rga_sync");
+    commit.print("main_atomic_ioctl");
+    flipWait.print("main_flip_event");
+    service.print("main_worker");
+    endToEnd.print("main_dqbuf_to_flip");
     // 翻页耗时从提交到完成事件，包含等待刷新的时间。
     for (const auto value : flipSamples)
         flipTime += value;
     std::sort(flipSamples.begin(), flipSamples.end());
     const auto p95 = flips ? flipSamples[(flipSamples.size() - 1) * 95 / 100] : 0;
+    const double captureFps = lastTimestamp > firstTimestamp
+        ? (captured - 1) * 1000000.0 / (lastTimestamp - firstTimestamp) : 0;
     std::printf("captured=%u displayed=%u flip_done=%u gaps=%llu errors=%u timeouts=%u "
-                "display_fps=%.2f rga_mean_ms=%.3f cpu_mean_ms=%.3f flip_mean_ms=%.3f flip_p95_ms=%.3f stopped=%s\n",
+                "skipped=%u osd_updates=%u capture_fps=%.2f display_fps=%.2f rga_mean_ms=%.3f "
+                "cpu_mean_ms=%.3f flip_mean_ms=%.3f flip_p95_ms=%.3f stopped=%s\n",
                 captured, displayed, flips, static_cast<unsigned long long>(gaps), errors, timeouts,
-                elapsed > 0 ? displayed / elapsed : 0, rga && displayed ? processingTime / displayed : 0,
+                skipped, osdUpdates, captureFps, elapsed > 0 ? displayed / elapsed : 0,
+                rga && displayed ? processingTime / displayed : 0,
                 !direct && !rga && displayed ? processingTime / displayed : 0,
                 flips ? flipTime / flips : 0, p95, stopRequested ? "signal" : "normal");
     std::puts("Display released; camera format restored");
+    if (captured != displayed + skipped + errors)
+        throw std::runtime_error("Preview frame accounting mismatch");
     if (errors || timeouts || gaps || displayed == 0)
         throw std::runtime_error("Preview finished with capture errors, gaps or timeouts");
 }

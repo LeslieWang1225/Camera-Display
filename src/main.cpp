@@ -12,15 +12,16 @@
 
 namespace {
 // 信号处理函数只置停止标志，由主流程回收资源。
-volatile std::sig_atomic_t stopRequested = 0;
-void requestStop(int) { stopRequested = 1; }
+static_assert(std::atomic<bool>::is_always_lock_free);
+std::atomic<bool> stopRequested{false};
+void requestStop(int) { stopRequested = true; }
 
 void usage()
 {
     std::cout << "Usage: camera_app [--mode capture] [--device PATH] [--width N] [--height N]\n"
                  "                  [--frames N] [--duration SECONDS] [--save-frame PATH]\n"
                  "                  [--crop LEFT,TOP,WIDTH,HEIGHT]\n"
-                 "       camera_app --mode preview [--path nv12|rga|cpu] [--device PATH]\n"
+                 "       camera_app --mode preview [--path nv12|rga|cpu|portrait|portrait-rgb] [--async] [--osd] [--yolo] [--device PATH]\n"
                  "                  [--drm-device PATH] [--duration SECONDS] [--crop LEFT,TOP,WIDTH,HEIGHT]\n";
 }
 
@@ -67,6 +68,23 @@ Options parse(int argc, char** argv)
     Options options;
     for (int index = 1; index < argc; ++index) {
         const std::string key = argv[index];
+        if (key == "--yolo") {
+#ifdef COURSE_WITH_YOLO
+            options.previewOptionsSet = true;
+            options.preview.yolo = options.preview.osd = options.preview.async = true;
+            continue;
+#else
+            throw std::invalid_argument("Build with tools/build_selfpath.sh to enable --yolo");
+#endif
+        }
+        if (key == "--async" || key == "--osd") {
+            options.previewOptionsSet = true;
+            if (key == "--async")
+                options.preview.async = true;
+            else
+                options.preview.osd = true;
+            continue;
+        }
         if (index + 1 == argc)
             throw std::invalid_argument("Missing value for " + key);
         const std::string value = argv[++index];
@@ -89,8 +107,13 @@ Options parse(int argc, char** argv)
             options.config.useCrop = true;
         } else if (key == "--mode" && (value == "capture" || value == "preview")) {
             options.previewMode = value == "preview";
-        } else if (key == "--path" && (value == "nv12" || value == "rga" || value == "cpu")) {
-            if (value == "cpu")
+        } else if (key == "--path" && (value == "nv12" || value == "rga" || value == "cpu" ||
+                                      value == "portrait" || value == "portrait-rgb")) {
+            if (value == "portrait-rgb")
+                options.preview.path = PreviewPath::PortraitRgb;
+            else if (value == "portrait")
+                options.preview.path = PreviewPath::Portrait;
+            else if (value == "cpu")
                 options.preview.path = PreviewPath::Cpu;
             else
                 options.preview.path = value == "rga" ? PreviewPath::Rga : PreviewPath::Nv12;
@@ -106,12 +129,17 @@ Options parse(int argc, char** argv)
     if (options.previewMode) {
         if (options.frames || !options.sample.empty() || options.captureSizeSet)
             throw std::invalid_argument("Preview uses the native DSI size; use --duration and --crop");
+        if (options.preview.yolo && (options.preview.path != PreviewPath::Portrait ||
+                                     options.config.device != "/dev/video0"))
+            throw std::invalid_argument("--yolo requires --path portrait and /dev/video0");
         options.preview.device = options.config.device;
         options.preview.seconds = options.seconds ? static_cast<int>(options.seconds) : 10;
+        if (options.config.useCrop && options.preview.isPortrait())
+            throw std::invalid_argument("Portrait preview uses the full sensor view; omit --crop");
         if (options.config.useCrop)
             options.preview.crop = options.config.crop;
     } else if (options.previewOptionsSet) {
-        throw std::invalid_argument("--path and --drm-device require preview mode");
+        throw std::invalid_argument("--path, --drm-device, --async, --osd and --yolo require preview mode");
     }
     if (!options.frames && !options.seconds)
         options.seconds = 10;

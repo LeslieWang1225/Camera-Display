@@ -15,6 +15,13 @@ if [ "$model" != "Alientek ATK-DLRK3568 Board" ]; then
     exit 1
 fi
 
+# 推理版随程序部署配套模型、标签和运行库。
+if [ -f "$build_dir/librknnrt.so" ]; then
+    "$adb_bin" -s "$serial" shell "mkdir -p $target/model"
+    "$adb_bin" -s "$serial" push "$build_dir/model/yolov8n.rknn" "$build_dir/model/coco_80_labels_list.txt" "$target/model/"
+    "$adb_bin" -s "$serial" push "$build_dir/librknnrt.so" "$target/"
+fi
+
 # 先上传到独立临时文件，成功后再替换。
 staged=$("$adb_bin" -s "$serial" shell "mkdir -p $target && mktemp $target/camera_app.XXXXXX" | tr -d '\r\n')
 case "$staged" in
