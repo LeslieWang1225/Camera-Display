@@ -2,17 +2,18 @@
 
 #include "v4l2_capture.hpp"
 
-#include <chrono>
-#include <atomic>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
-#include <utility>
 #include <thread>
+#include <utility>
+#include <vector>
 
 struct PreviewFrame {
     CameraFrame frame;
@@ -48,7 +49,6 @@ public:
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            recycle();
             if (failure_)
                 std::rethrow_exception(failure_);
             // 单槽队列仅替换尚未被显示线程取走的帧。
@@ -76,23 +76,26 @@ public:
     void stage(Stage value) { stage_.store(value, std::memory_order_relaxed); }
     const std::array<uint32_t, 4>& dropsDuring() const { return dropsDuring_; }
 
-    uint32_t finish()
-    {
-        join();
-        if (failure_)
-            std::rethrow_exception(failure_);
-        recycle();
-        return skipped_;
-    }
-
-private:
     void recycle()
     {
+        if (!async_)
+            return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (failure_)
+            std::rethrow_exception(failure_);
         for (auto index : returned_)
             camera_.requeue(index);
         returned_.clear();
     }
 
+    uint32_t finish()
+    {
+        join();
+        recycle();
+        return skipped_;
+    }
+
+private:
     void join()
     {
         if (!thread_.joinable())

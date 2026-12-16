@@ -747,6 +747,7 @@ void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopReq
             bool ready = false;
             unsigned stalled = 0;
             while (!stopRequested && Clock::now() < deadline && !ready && stalled < 4) {
+                worker.recycle(); // 取下一帧前归还显示线程已用完的槽位。
                 const auto status = camera.dequeue(acquired, 250);
                 if (status == DequeueResult::Timeout && Clock::now() < deadline) {
                     ++stalled;
