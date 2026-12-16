@@ -7,9 +7,13 @@
 ## 功能特性
 
 - **V4L2 采集**。从 RKISP 获取 NV12 图像，记录帧率、帧序号缺口、错误帧和超时，可保存一帧原始图像。
+- **默认竖屏预览**。ISP 将完整的 3840×2160 视野缩至 1920×1080 NV12，RGA 逆时针旋转 90°，保留 NV12，由显示控制器转色，DSI 按原生 1080×1920 显示。
 - **CPU 拷贝基线**。通过 V4L2 MMAP 访问 4K NV12，CPU 逐行拷贝裁切区域，经最近邻缩放和 BT.601 全范围转色后交替写入两块 XRGB8888 显示缓冲。
 - **NV12 零拷贝直显**。由 ISP 裁切并缩放，DRM 显示图层通过 DMA-BUF 共享采集缓冲并直接扫描输出。
 - **RGA 双缓冲预览**。RGA 读取 4K NV12 采集缓冲，完成裁切、缩放和色彩转换，将 XRGB8888 写入两块交替使用的 DRM 显示缓冲，全程无需 CPU 拷贝相机帧的像素。
+- **异步预览**。采集和显示分线程运行，待显示队列只保留最新一帧。保留原有同步路径用于对照。
+- **YOLOv8n 实时检测**。可选推理版从 ISP 副路取帧，在竖屏上叠加检测框、COCO 类别和置信度。
+- **双图层显示**。VOP2 将相机画面和半透明中文状态条合成，显示处理路径、采集与显示帧率、累计主动跳帧数。
 - **资源管理**。依据 CPU 或 RGA 处理完成和 DRM 翻页事件归还缓冲，退出时释放资源并恢复采集格式和裁切配置。
 
 ## 环境要求
@@ -21,7 +25,7 @@
 | 内核与系统 | Rockchip Linux 5.10.160 BSP、Buildroot，启用 IMX415、D-PHY、RKISP 和 IOMMU |
 | 显示 | 支持原生 `1080×1920` 模式的 MIPI DSI 屏，应用需能取得 DRM master |
 | 宿主机 | CMake、板卡 SDK 提供的 AArch64 交叉工具链和 ADB |
-| 预览库 | SDK 与板端对应的 libdrm、librga |
+| 预览库 | SDK 与板端对应的 libdrm、librga、Cairo 和线程库，状态条使用 Noto Sans SC、DejaVu Sans 字体 |
 
 ## 快速开始
 
@@ -67,27 +71,39 @@ cmake --build build
 
 ```sh
 cd /tmp/course-camera
+./camera_app --mode preview --path portrait --async --osd --duration 60
 ./camera_app --mode capture --frames 60 --save-frame sample.nv12
 ./camera_app --mode preview --path cpu --duration 20
 ./camera_app --mode preview --path nv12 --duration 20
 ./camera_app --mode preview --path rga --duration 20
+./camera_app --mode preview --path nv12 --async --osd --duration 60
 ```
 
 采集默认使用 `/dev/video0`。预览默认使用 `/dev/dri/card0`，也可用 `--device` 和 `--drm-device` 指定实际节点。重复保存时请换一个文件名，已有样帧会被保留。运行中按 Ctrl+C 退出。
 
-预览结束后会输出 `displayed`、`display_fps`、`gaps`、`errors` 和 `timeouts`。`cpu_mean_ms` 统计 CPU 路径每个显示帧的拷贝与软件处理耗时，`rga_mean_ms` 统计 RGA 路径的处理耗时，翻页等待单独计时。已有约 20 秒的实板联调中，NV12 直显和 RGA 路径均达到约 25 FPS，未记录到序号缺口、错误帧和超时。
+预览结束后会输出 `displayed`、`display_fps`、`gaps`、`errors` 和 `timeouts`。`cpu_mean_ms` 统计 CPU 路径每个显示帧的拷贝与软件处理耗时，`rga_mean_ms` 统计 RGA 路径的处理耗时，翻页等待单独计时。在已解除 RKAIQ 帧率限制的实板上，竖屏异步预览带状态条运行 65 秒，采集和显示各 1951 帧，RGA 平均耗时 4.988 ms，未见序号缺口、主动跳帧、错误帧或超时。
 
 ## 实现说明
 
-图像经 `IMX415 → CSI-2 / D-PHY0 → RKISP` 进入 V4L2 采集缓冲。两条硬件预览路径通过 DMA-BUF 将采集缓冲交给下游设备。CPU 路径通过 V4L2 MMAP 读取像素，导出的 DMA-BUF fd 用于同步 CPU 读访问。
+图像经 `IMX415 → CSI-2 / D-PHY0 → RKISP` 进入 V4L2 采集缓冲。硬件预览路径通过 DMA-BUF 将采集缓冲交给下游设备。CPU 路径通过 V4L2 MMAP 读取像素，导出的 DMA-BUF fd 用于同步 CPU 读访问。
 
 | 路径 | 运行模式 | 数据传输和缓冲归还时机 |
 | --- | --- | --- |
+| V4L2 → RGA → DRM | `preview --path portrait` | 竖屏全视野，RGA 将完整 1080p 图像旋转并写入两块交替显示的 NV12 缓冲，处理完成后归还源帧 |
+| V4L2 → RGA → DRM | `preview --path portrait-rgb` | 竖屏对照路径，由 RGA 同时旋转并转换为 XRGB8888 |
 | V4L2 → CPU → DRM | `preview --path cpu` | 传统 CPU 拷贝基线。CPU 将 `3840×2160 NV12` 中的裁切区域逐行拷贝到中间缓冲，软件缩放并转色为 `1080×1920 XRGB8888`，直接写入 DRM 显示缓冲。处理完成后归还采集缓冲，旧显示缓冲在翻页完成后恢复可写 |
 | V4L2 → DRM | `preview --path nv12` | 共享采集缓冲的零拷贝直显。DRM overlay 直接从 ISP 输出的 `1080×1920 NV12` 采集缓冲扫描，收到下一帧的翻页完成事件后归还上一帧的采集缓冲 |
 | V4L2 → RGA → DRM | `preview --path rga` | 无 CPU 像素拷贝的硬件加速通路。RGA 读取 `3840×2160 NV12` 源缓冲，将处理后的 `1080×1920 XRGB8888` 写入独立的 DRM 显示缓冲。RGA 同步处理结束后归还采集缓冲，旧显示缓冲在翻页完成后恢复可写 |
 | 仅采集 | `capture` | 应用取帧并统计，随后归还采集缓冲 |
 | 保存 NV12 文件 | `capture --save-frame PATH` | 涉及 CPU 访问与文件写入。应用映射采集缓冲，通过 `DMA_BUF_IOCTL_SYNC` 同步 CPU 读访问，并用 `write()` 保存原始 NV12，随后归还采集缓冲 |
+
+### 异步调度与状态条
+
+五条预览路径均支持独立开关 `--async` 和 `--osd`。默认同步预览使用 4 个采集缓冲，NV12 同步直显叠加状态条时申请 5 个。异步模式申请 6 个，主线程负责取帧和还帧，显示线程负责处理、提交和等待翻页。显示繁忙时，主线程只替换尚未取走的待显示帧。直显仍须等翻页完成才能释放旧帧。退出时先处理最后的待显示帧并等待显示线程结束，再解绑图层、回收缓冲。
+
+`capture_fps` 按驱动时间戳计算，`display_fps` 按运行时间统计。正常结束时 `captured = displayed + skipped + errors`。`skipped` 是应用主动替换的帧数，`gaps` 是采集序号缺口。两者分别计数。状态条每秒左右更新一次，首个统计窗口内帧率显示为 `--`。
+
+仅启用状态条时，视频使用空闲 overlay，主图层显示两块交替更新的 ARGB8888 小缓冲。Cairo 只绘制左上角的状态条（竖屏 704×80，横屏 80×704），视频和状态条一起通过 DRM Atomic 提交。若缺少可用图层或原子检查失败，程序报错退出。退出时恢复原图层，若 BSP 已释放开机 Logo 则解绑并交还系统显示。
 
 ## 命令行选项
 
@@ -98,11 +114,38 @@ cd /tmp/course-camera
 | `--frames N`、`--width N`、`--height N` | 采集模式的帧数和输出尺寸，默认尺寸为 `1920×1080` |
 | `--duration SECONDS` | 运行时长。预览默认 10 秒，支持 1 至 1800 秒 |
 | `--save-frame PATH` | 在采集模式保存一帧原始 NV12 |
-| `--path cpu\|nv12\|rga`、`--drm-device PATH` | 预览路径与 DRM 设备，默认 `nv12` 和 `/dev/dri/card0` |
+| `--path portrait\|portrait-rgb\|cpu\|nv12\|rga`、`--drm-device PATH` | 预览路径与 DRM 设备，默认 `portrait` 和 `/dev/dri/card0` |
 | `--crop LEFT,TOP,WIDTH,HEIGHT` | 指定源画面裁切区域 |
+| `--async` | 仅预览，启用采集与显示分线程调度 |
+| `--osd` | 仅预览，启用独立的 DRM 状态图层 |
+| `--yolo` | 推理版竖屏实时检测，使用 `/dev/video0` 和 `/dev/video1`，自动启用异步预览和 OSD |
 | `--help` | 查看使用说明 |
 
-三条预览路径的默认裁切均为 `1316,8,1206,2144`。坐标和尺寸须为偶数，区域须位于 `3840×2160` 内，且宽高比为 `9:16`。
+竖屏 `portrait` 和 `portrait-rgb` 使用完整视野，不接受 `--crop`。横屏 `nv12`、`rga` 和 `cpu` 的默认裁切均为 `1316,8,1206,2144`。坐标和尺寸须为偶数，区域须位于 `3840×2160` 内，且宽高比为 `9:16`。
+
+## YOLOv8n 实时检测
+
+实板保留 IMX415 4K RAW10。试切原生 1080p RAW12 时，进入 RGA 前的 ISP 输出已有黑条，切回时还出现过 IOMMU 页错误。当前应用不切换传感器模式。
+
+在主机项目根目录执行以下命令构建推理版，替代上面的普通构建步骤。需要正点原子配套例程、`unzip` 和 RK3568 SDK。将 BOARD_SERIAL 换成开发板序列号。
+
+```sh
+./tools/build_selfpath.sh "$HOME/Alientek_Documents/01、程序源码/01、AI例程/01、源码/10_yolov8/yolov8.zip" /tmp/course-yolo-live
+./tools/deploy_rk3568.sh BOARD_SERIAL /tmp/course-yolo-live
+```
+
+板端从程序目录启动，以便读取 `model/` 下的模型和标签。按 Ctrl+C 可提前退出。板端 `/tmp` 在重启后可能清空，届时需重新部署。
+
+```sh
+cd /tmp/course-camera
+./camera_app --mode preview --yolo --duration 60
+```
+
+主路保留 NV12 竖屏预览。副路线程从 `/dev/video1` 读取 640×360 NV12，每两帧检测一次。RGA 逆时针旋转 90° 并转为 360×640 RGB888，左右各填充 140 像素，形成 640×640 模型输入。后处理去除补边，坐标乘 3 并限制在 1080×1920 内。
+
+显示线程读取最新结果，透明 ARGB8888 全屏双缓冲承载状态条、边框和置信度标签，视频与图层通过 DRM Atomic 一起更新。框标签显示跟踪 ID。副路按相邻检测框的重叠程度关联目标，随移动幅度调整坐标平滑强度。连续三次未匹配时清除旧框。候选类别连续出现四次后才更新标签。相近目标交叉或快速移出旧框时，ID 可能改变。检测与视频异步，快速移动时框可能略滞后。程序输出的 `yolo samples` 是推理次数，`hits` 是有目标的推理次数。主路主动跳帧和采集序号缺口分别统计。退出时输出同一跟踪目标的原始类别变化次数和实际标签变化次数。
+
+构建目录还保留独立副路测试程序 `selfpath_yolov8n`，需要时可单独传到同一板端目录运行。它预热 30 帧后每 3 帧检测一次，共 80 次。运行推理预览时请勿同时启动该工具占用副路。
 
 ## 项目文件
 
@@ -111,6 +154,9 @@ cd /tmp/course-camera
 | [src/main.cpp](./src/main.cpp) | 参数解析、采集入口和统计 |
 | [src/v4l2_capture.cpp](./src/v4l2_capture.cpp) | V4L2 配置、采集队列和 DMA-BUF 导出 |
 | [src/display_preview.cpp](./src/display_preview.cpp) | CPU 与 RGA 图像处理、DRM/KMS 显示和翻页同步 |
+| [src/preview_worker.hpp](./src/preview_worker.hpp) | 单槽待显示队列、显示线程和槽位归还 |
+| [src/preview_osd.hpp](./src/preview_osd.hpp) | 状态条和检测框绘制 |
+| [src/yolo_detector.cpp](./src/yolo_detector.cpp) | 副路采集、RGA 预处理、RKNN 推理和结果发布 |
 | [inc/](./inc/) | 采集和预览的头文件 |
 | [bsp/](./bsp/) | 设备树片段、内核配置及 IMX415 驱动源码 |
 | [tools/](./tools/) | RK3568 交叉编译与 ADB 部署脚本 |
