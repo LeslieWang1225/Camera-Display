@@ -1,9 +1,11 @@
-#include "display_preview.hpp"
-#include "v4l2_capture.hpp"
+#include "display/display_preview.hpp"
+#include "capture/capture_stats.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -11,17 +13,17 @@
 #include <stdexcept>
 
 namespace {
-// 信号处理函数只置停止标志，由主流程回收资源。
 static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<bool> stopRequested{false};
 void requestStop(int) { stopRequested = true; }
 
 void usage()
 {
+    std::cout << "Interactive preview: camera_app --ui\n";
     std::cout << "Usage: camera_app [--mode capture] [--device PATH] [--width N] [--height N]\n"
                  "                  [--frames N] [--duration SECONDS] [--save-frame PATH]\n"
                  "                  [--crop LEFT,TOP,WIDTH,HEIGHT]\n"
-                 "       camera_app --mode preview [--path nv12|rga|cpu|portrait|portrait-rgb] [--async] [--osd] [--yolo] [--device PATH]\n"
+                 "       camera_app --mode preview [--path rga|dmabuf-direct|cpu] [--async] [--osd] [--yolo] [--device PATH]\n"
                  "                  [--drm-device PATH] [--duration SECONDS] [--crop LEFT,TOP,WIDTH,HEIGHT]\n";
 }
 
@@ -52,6 +54,14 @@ v4l2_rect cropRect(const std::string& value)
     return {static_cast<int32_t>(fields[0]), static_cast<int32_t>(fields[1]), fields[2], fields[3]};
 }
 
+PreviewPath previewPath(const std::string& value)
+{
+    if (value == "dmabuf-direct") return PreviewPath::DmaBufDirect;
+    if (value == "rga") return PreviewPath::Rga;
+    if (value == "cpu") return PreviewPath::Cpu;
+    throw std::invalid_argument("Unknown preview path: " + value);
+}
+
 struct Options {
     CaptureConfig config;
     uint32_t frames = 0;
@@ -59,26 +69,21 @@ struct Options {
     std::string sample;
     PreviewConfig preview;
     bool previewMode = false;
-    bool captureSizeSet = false;
-    bool previewOptionsSet = false;
 };
 
 Options parse(int argc, char** argv)
 {
     Options options;
+    bool captureSizeSet = false, previewOptionsSet = false;
     for (int index = 1; index < argc; ++index) {
         const std::string key = argv[index];
         if (key == "--yolo") {
-#ifdef COURSE_WITH_YOLO
-            options.previewOptionsSet = true;
+            previewOptionsSet = true;
             options.preview.yolo = options.preview.osd = options.preview.async = true;
             continue;
-#else
-            throw std::invalid_argument("Build with tools/build_selfpath.sh to enable --yolo");
-#endif
         }
         if (key == "--async" || key == "--osd") {
-            options.previewOptionsSet = true;
+            previewOptionsSet = true;
             if (key == "--async")
                 options.preview.async = true;
             else
@@ -90,10 +95,10 @@ Options parse(int argc, char** argv)
         const std::string value = argv[++index];
         if (key == "--width") {
             options.config.width = number(value);
-            options.captureSizeSet = true;
+            captureSizeSet = true;
         } else if (key == "--height") {
             options.config.height = number(value);
-            options.captureSizeSet = true;
+            captureSizeSet = true;
         } else if (key == "--frames")
             options.frames = number(value);
         else if (key == "--duration")
@@ -107,38 +112,30 @@ Options parse(int argc, char** argv)
             options.config.useCrop = true;
         } else if (key == "--mode" && (value == "capture" || value == "preview")) {
             options.previewMode = value == "preview";
-        } else if (key == "--path" && (value == "nv12" || value == "rga" || value == "cpu" ||
-                                      value == "portrait" || value == "portrait-rgb")) {
-            if (value == "portrait-rgb")
-                options.preview.path = PreviewPath::PortraitRgb;
-            else if (value == "portrait")
-                options.preview.path = PreviewPath::Portrait;
-            else if (value == "cpu")
-                options.preview.path = PreviewPath::Cpu;
-            else
-                options.preview.path = value == "rga" ? PreviewPath::Rga : PreviewPath::Nv12;
-            options.previewOptionsSet = true;
+        } else if (key == "--path") {
+            options.preview.path = previewPath(value);
+            previewOptionsSet = true;
         } else if (key == "--drm-device") {
             options.preview.drmDevice = value;
-            options.previewOptionsSet = true;
+            previewOptionsSet = true;
         } else {
             throw std::invalid_argument("Unsupported option: " + key + " " + value);
         }
     }
     // 预览输出由 DSI 模式决定，采集模式可单独设置宽高和帧数。
     if (options.previewMode) {
-        if (options.frames || !options.sample.empty() || options.captureSizeSet)
+        if (options.frames || !options.sample.empty() || captureSizeSet)
             throw std::invalid_argument("Preview uses the native DSI size; use --duration and --crop");
-        if (options.preview.yolo && (options.preview.path != PreviewPath::Portrait ||
+        if (options.preview.yolo && (options.preview.path != PreviewPath::Rga ||
                                      options.config.device != "/dev/video0"))
-            throw std::invalid_argument("--yolo requires --path portrait and /dev/video0");
+            throw std::invalid_argument("--yolo requires --path rga and /dev/video0");
         options.preview.device = options.config.device;
-        options.preview.seconds = options.seconds ? static_cast<int>(options.seconds) : 10;
-        if (options.config.useCrop && options.preview.isPortrait())
-            throw std::invalid_argument("Portrait preview uses the full sensor view; omit --crop");
+        if (options.seconds) options.preview.seconds = static_cast<int>(options.seconds);
+        if (options.config.useCrop && options.preview.path == PreviewPath::Rga)
+            throw std::invalid_argument("--path rga uses the full sensor view; omit --crop");
         if (options.config.useCrop)
             options.preview.crop = options.config.crop;
-    } else if (options.previewOptionsSet) {
+    } else if (previewOptionsSet) {
         throw std::invalid_argument("--path, --drm-device, --async, --osd and --yolo require preview mode");
     }
     if (!options.frames && !options.seconds)
@@ -148,7 +145,7 @@ Options parse(int argc, char** argv)
     return options;
 }
 
-int run(const Options& options)
+int runCapture(const Options& options)
 {
     using Clock = std::chrono::steady_clock;
     V4L2Capture camera(options.config);
@@ -166,10 +163,10 @@ int run(const Options& options)
     const auto sampleReadyAt = Clock::now() + std::chrono::milliseconds(options.seconds == 1 ? 400 : 1000);
     const auto deadline = options.seconds ? Clock::now() + std::chrono::seconds(options.seconds)
                                           : Clock::time_point::max();
-    uint32_t received = 0, errors = 0, timeouts = 0, previous = 0;
-    uint64_t gaps = 0, first = 0, last = 0;
+    uint32_t errors = 0, timeouts = 0;
+    CaptureStats stats;
     bool saved = false;
-    while (!stopRequested && (!options.frames || received < options.frames)) {
+    while (!stopRequested && (!options.frames || stats.count < options.frames)) {
         const auto now = Clock::now();
         if (now >= deadline)
             break;
@@ -188,25 +185,18 @@ int run(const Options& options)
             }
             continue;
         }
-        if (received == 0) {
-            first = frame.timestampUs;
+        if (stats.count == 0) {
             std::cout << "first_frame index=" << frame.index << " sequence=" << frame.sequence
                       << " dma_fd=" << frame.dmaFd << " length=" << frame.length
                       << " bytesused=" << frame.bytesUsed << " y_offset=" << frame.offsets[0]
-                      << " uv_offset=" << frame.offsets[1] << " timestamp_us=" << first
+                      << " uv_offset=" << frame.offsets[1] << " timestamp_us=" << frame.timestampUs
                       << " flags=0x" << std::hex << frame.flags << std::dec << std::endl;
-        } else {
-            const uint32_t step = frame.sequence - previous;
-            if (step > 1 && step < (uint32_t(1) << 31))
-                gaps += step - 1;
         }
-        ++received;
-        previous = frame.sequence;
-        last = frame.timestampUs;
+        stats.observe(frame);
         if (frame.flags & V4L2_BUF_FLAG_ERROR) {
             ++errors;
         } else if (!saved && !options.sample.empty() &&
-                   (Clock::now() >= sampleReadyAt || received == options.frames)) {
+                   (Clock::now() >= sampleReadyAt || stats.count == options.frames)) {
             camera.saveFrame(frame, options.sample);
             saved = true;
             std::cout << "sample=" << options.sample << " sequence=" << frame.sequence << std::endl;
@@ -214,35 +204,31 @@ int run(const Options& options)
         camera.requeue(frame.index);
     }
     camera.close();
-    // N 帧对应 N-1 个间隔，使用驱动时间戳计算采集帧率。
-    const auto fps = last > first && received > 1 ? (received - 1) * 1000000.0 / (last - first) : 0.0;
-    std::cout << "frames=" << received << " sequence_gaps=" << gaps << " error_frames=" << errors
-              << " timeouts=" << timeouts << " fps=" << std::fixed << std::setprecision(2) << fps
+    std::cout << "frames=" << stats.count << " sequence_gaps=" << stats.gaps << " error_frames=" << errors
+              << " timeouts=" << timeouts << " fps=" << std::fixed << std::setprecision(2) << stats.fps()
               << " stopped=" << (stopRequested ? "signal" : "normal") << "\n";
-    return (errors || timeouts || (!received && !stopRequested) || (!options.sample.empty() && !saved)) ? 1 : 0;
+    return (errors || timeouts || (!stats.count && !stopRequested) || (!options.sample.empty() && !saved)) ? 1 : 0;
 }
 } // 命名空间
 
 int main(int argc, char** argv)
 {
-    if (argc == 2 && std::string(argv[1]) == "--help") {
-        usage();
-        return 0;
-    }
     std::signal(SIGINT, requestStop);
     std::signal(SIGTERM, requestStop);
     try {
+        if (argc == 2 && std::string(argv[1]) == "--help") {
+            usage();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--ui")
+            return runCameraUi(argc, argv, stopRequested);
         const auto options = parse(argc, argv);
         if (!options.previewMode)
-            return run(options);
-#ifdef COURSE_WITH_PREVIEW
+            return runCapture(options);
         displayStream(options.preview, stopRequested);
         return 0;
-#else
-        throw std::runtime_error("Preview requires a build with COURSE_BUILD_DISPLAY_ONCE=ON");
-#endif
     } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
+        std::fprintf(stderr, "%s\n", error.what());
         return 1;
     }
 }

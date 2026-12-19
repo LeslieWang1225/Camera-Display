@@ -1,6 +1,6 @@
 #pragma once
 
-#include "v4l2_capture.hpp"
+#include "capture/v4l2_capture.hpp"
 
 #include <array>
 #include <atomic>

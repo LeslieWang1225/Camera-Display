@@ -1,6 +1,6 @@
 #pragma once
 
-#include "yolo_detector.hpp"
+#include "inference/yolo_detector.hpp"
 #include <algorithm>
 #include <cairo/cairo.h>
 #include <chrono>
@@ -19,10 +19,10 @@ public:
     const uint32_t width, height;
     using Clock = std::chrono::steady_clock;
 
-    PreviewOsd(const char* path, bool async, bool portrait, bool yolo)
+    PreviewOsd(const char* path, bool async, bool portrait, bool yolo, bool customBar = false)
         : width(yolo ? 1080 : (portrait ? length : thickness)),
           height(yolo ? 1920 : (portrait ? thickness : length)),
-          path_(yolo ? "YOLOv8n" : path), async_(async), yolo_(yolo) {}
+          path_(yolo ? "YOLOv8n" : path), async_(async), yolo_(yolo), customBar_(customBar) {}
 
     void prepare(uint8_t* pixels, uint32_t pitch)
     {
@@ -31,15 +31,15 @@ public:
     }
 
     bool update(uint8_t* pixels, uint32_t pitch, uint32_t captured, uint32_t displayed, uint32_t skipped,
-                const Detections& results)
+                const Detections& results, bool force = false)
     {
         const auto now = Clock::now();
         const double seconds = std::chrono::duration<double>(now - last_).count();
         const bool stats = !lastCaptured_ || seconds >= 1.0;
-        if (!stats && (generation_ == results.generation || sameOverlay(drawnBoxes_, results.boxes)))
+        if (!force && !stats && (generation_ == results.generation || sameOverlay(drawnBoxes_, results.boxes)))
             return false;
         if (stats) {
-            if (lastCaptured_) {
+            if (lastCaptured_ && !customBar_) {
                 std::snprintf(capture_, sizeof(capture_), "%.1f", (captured - lastCaptured_) / seconds);
                 std::snprintf(display_, sizeof(display_), "%.1f", (displayed - lastDisplayed_) / seconds);
                 std::snprintf(drops_, sizeof(drops_), "%u", skipped);
@@ -145,7 +145,7 @@ private:
 
     void paint(uint8_t* pixels, uint32_t pitch, const Detections& results, bool stats)
     {
-        if (stats || !bar_)
+        if (!customBar_ && (stats || !bar_))
             updateBar();
         if (!yolo_) {
             copyOverlay(pixels, pitch, cairo_get_target(bar_.get()));
@@ -158,14 +158,17 @@ private:
         cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
         for (const auto& r : regions_)
             cairo_rectangle(cr, r.x, r.y, r.right - r.x, r.bottom - r.y);
-        cairo_rectangle(cr, 24, 24, length, thickness);
+        if (!customBar_)
+            cairo_rectangle(cr, 24, 24, length, thickness);
         cairo_fill(cr);
         cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
         regions_.clear();
         drawBoxes(cr, results);
-        cairo_set_source_surface(cr, cairo_get_target(bar_.get()), 24, 24);
-        cairo_rectangle(cr, 24, 24, length, thickness);
-        cairo_fill(cr);
+        if (!customBar_) {
+            cairo_set_source_surface(cr, cairo_get_target(bar_.get()), 24, 24);
+            cairo_rectangle(cr, 24, 24, length, thickness);
+            cairo_fill(cr);
+        }
         auto* surface = cairo_get_target(cr);
         if (cairo_status(cr) || cairo_surface_status(surface))
             throw std::runtime_error("Failed to render preview OSD");
@@ -202,7 +205,7 @@ private:
                 copy(r);
             for (const auto& r : regions_)
                 copy(r);
-            if (history.statsFrame != lastCaptured_)
+            if (!customBar_ && history.statsFrame != lastCaptured_)
                 copy({24, 24, 24 + length, 24 + thickness});
         }
         history.regions = regions_;
@@ -257,7 +260,7 @@ private:
     unsigned generation_ = 0;
     char capture_[24] = "--", display_[24] = "--", drops_[24] = "0";
     const char* path_;
-    bool async_, yolo_;
+    bool async_, yolo_, customBar_;
     Clock::time_point last_{};
     uint32_t lastCaptured_ = 0, lastDisplayed_ = 0;
 };

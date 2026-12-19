@@ -28,10 +28,9 @@ public:
     void start();
     void finish();
     bool read(Detections& result);
-    int benchmark();
 
 private:
-    int run(bool benchmark);
+    void run();
     std::atomic<bool> stop_{false};
     std::thread thread_;
     std::mutex mutex_;

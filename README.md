@@ -1,185 +1,245 @@
-# RK3568 IMX415 相机采集与显示
+# Camera-Display
 
-基于 V4L2、DMA-BUF 和 DRM/KMS 的相机采集与实时预览程序，适配正点原子 ATK-DLRK3568、Sony IMX415 和 MIPI DSI 屏。
+基于 **RK3568 SoC 与 Sony IMX415** 的嵌入式实时视觉终端，支持 1080p60 双路采集、MIPI DSI 竖屏显示、YOLOv8n 目标检测与 Qt 触摸交互。
 
-应用使用 C++17，支持仅采集、CPU 拷贝基线、NV12 直显和 RGA 双缓冲预览。仓库包含应用源码、板级设备树片段、配套内核配置和构建部署脚本。
+---
 
-## 当前主线
+## 一、项目简介
 
-IMX415 1080p60 双路采集、竖屏预览与 YOLOv8n 检测已跑通。课设接下来按 **P2 显示优化 → P6 最小交互 → 演示验收** 推进，详见[课设计划与板端验收步骤](./docs/IMX415_1080p60.md)。
+### 1.1 概述
 
-[驱动对照源码](./bsp/imx415.c)保留 RAW12 60 FPS 候选改动，SDK 默认仍为原厂 4K30。板端补齐 1080p LSC 配置后，已验证 Binning 1080p30 与切回 4K30 均画面正常、LSC ON、30 FPS；新版 3A 服务仅在 IMX415 Binning 60 模式固定帧率，开启自动曝光后主路连续采集 3600 帧，末次统计为 60.00 FPS。
+本项目在正点原子 ATK-DLRK3568 开发板上实现了从图像传感器采集到目标检测与屏幕显示的完整链路。IMX415 通过四通道 MIPI CSI-2 接入 RKISP，由 ISP 同时输出两路分辨率不同的 NV12 图像。
 
-正式检测沿用 ISP 双路，主路保留 NV12 到 VOP2，副路仅为模型生成 RGB888。CPU、NV12 直显、RGA 和竖屏转色路径保留作对照。
+- **主路（MainPath）** 保留 1920×1080 画面。RGA 将图像旋转 270° 后写入 NV12 显示缓冲，由 VOP2 完成显示端色彩转换。
+- **副路（SelfPath）** 输出 640×360 图像。RGA 完成旋转、转色和补边，生成 640×640 RGB888 输入，交给 NPU 执行 YOLOv8n 推理。
 
-## 功能特性
+两路独立调度。即使模型每秒只完成约 20 次推理，视频仍可按接近 60 FPS 的速度刷新。用户可以在触摸屏上启停预览、开关检测或切换采集帧率。
 
-- **V4L2 采集**。从 RKISP 获取 NV12 图像，记录帧率、帧序号缺口、错误帧和超时，可保存一帧原始图像。
-- **默认竖屏预览**。ISP 主路输出 1920×1080 NV12，可来自 Binning 或 4K 缩放，RGA 逆时针旋转 90°，保留 NV12，由显示控制器转色，DSI 按原生 1080×1920 显示。
-- **CPU 拷贝基线**。通过 V4L2 MMAP 访问 4K NV12，CPU 逐行拷贝裁切区域，经最近邻缩放和 BT.601 全范围转色后交替写入两块 XRGB8888 显示缓冲。
-- **NV12 零拷贝直显**。由 ISP 裁切并缩放，DRM 显示图层通过 DMA-BUF 共享采集缓冲并直接扫描输出。
-- **RGA 双缓冲预览**。RGA 读取 4K NV12 采集缓冲，完成裁切、缩放和色彩转换，将 XRGB8888 写入两块交替使用的 DRM 显示缓冲，全程无需 CPU 拷贝相机帧的像素。
-- **异步预览**。采集和显示分线程运行，待显示队列只保留最新一帧。保留原有同步路径用于对照。
-- **YOLOv8n 实时检测**。可选推理版从 ISP 副路取帧，在竖屏上叠加检测框、COCO 类别和置信度。
-- **双图层显示**。VOP2 将相机画面和半透明中文状态条合成，显示处理路径、采集与显示帧率、累计主动跳帧数。
-- **资源管理**。依据 CPU 或 RGA 处理完成和 DRM 翻页事件归还缓冲，退出时释放资源并恢复采集格式和裁切配置。
+### 1.2 系统架构
 
-## 环境要求
-
-| 项目 | 要求 |
-| --- | --- |
-| 开发板 | 正点原子 ATK-DLRK3568 |
-| 相机 | Sony IMX415，四条 MIPI CSI-2 数据线接入 D-PHY0 |
-| 内核与系统 | Rockchip Linux 5.10.160 BSP、Buildroot，启用 IMX415、D-PHY、RKISP 和 IOMMU |
-| 显示 | 支持原生 `1080×1920` 模式的 MIPI DSI 屏，应用需能取得 DRM master |
-| 宿主机 | CMake、板卡 SDK 提供的 AArch64 交叉工具链和 ADB |
-| 预览库 | SDK 与板端对应的 libdrm、librga、Cairo 和线程库，状态条使用 Noto Sans SC、DejaVu Sans 字体 |
-
-## 快速开始
-
-### 1. 配置板端相机
-
-板端已有可用的 IMX415 媒体链路时，可直接构建应用。需要适配设备树时，把 [rk3568-atk-imx415.dtsi](./bsp/rk3568-atk-imx415.dtsi) 放入 SDK 内核的 `arch/arm64/boot/dts/rockchip/`，并在实际启动的板级 DTS 末尾包含该片段。
-
-```dts
-#include "rk3568-atk-imx415.dtsi"
+```mermaid
+flowchart TD
+    sensor["IMX415"] -->|MIPI CSI-2| isp["RKISP"]
+    isp --> main["MainPath · /dev/video0<br/>1920 × 1080 NV12"]
+    isp --> sub["SelfPath · /dev/video1<br/>640 × 360 NV12"]
+    main -->|DMA-BUF| rotate["RGA 旋转 270°"]
+    rotate --> video["DRM 视频层<br/>1080 × 1920 NV12"]
+    sub -->|DMA-BUF| prep["RGA 旋转、转色、补边<br/>640 × 640 RGB888"]
+    prep --> npu["YOLOv8n 推理 · yolo_detector.cpp<br/>RKNN Runtime · librknnrt.so"]
+    model["model/yolov8n.rknn"] -.-> npu
+    npu -->|9 个 INT8 张量| post["解码、NMS 与坐标还原<br/>third_party/yolov8/postprocess.cc"]
+    labels["model/coco_80_labels_list.txt"] -.-> post
+    post --> boxes["目标跟踪 · detection_tracker.hpp"]
+    boxes --> osd["Cairo 检测框 + Qt 控件<br/>DRM 图形层 · ARGB8888"]
+    video --> kms["DRM Atomic KMS"]
+    osd --> kms
+    kms --> vop["VOP2 图层合成"]
+    vop -->|MIPI DSI| lcd["LCD · 1080 × 1920"]
 ```
 
-该片段配置 I²C4 上的 IMX415（`0x1a`）和 D-PHY0 到 `rkisp_vir0` 的连接。合入时检查原板级设备树中是否已有同地址设备或重复的相机端点。将 [imx415.config](./bsp/imx415.config) 的选项合入板级内核配置，然后用配套 SDK 编译并部署实际使用的 DTB。
+**缓冲区流转**　V4L2 通过 DMA-BUF 将采集缓冲共享给 RGA。主路旋转完成后即可归还源缓冲，副路也在预处理完成后归还源缓冲。视频层和图形层通过 DRM Atomic KMS 一次提交，翻页确认后再复用旧的显示缓冲。
 
-板端启动后，可用以下命令确认 IMX415 到 `rkisp_mainpath` 的连接和视频节点。若实际媒体节点不是 `/dev/media0`，请根据设备枚举结果替换。
+---
+
+## 二、技术亮点
+
+### 2.1 IMX415 驱动扩展与 1080p60 适配
+
+在 Rockchip Linux 5.10 的 IMX415 V4L2 子设备驱动中，保留原有 4K30 和 Binning 30 模式，新增 **2×2 Binning 60 FPS 线性模式**。两种 Binning 模式均输出 1944×1097 RAW12，RKISP 从 `(12, 8)` 裁出 1920×1080。由于尺寸和像素格式相同，驱动需要单独处理帧间隔选择，避免上层重复协商格式时回退到 30 FPS。
+
+| 驱动改动 | 参考板 SDK 实现 |
+| --- | --- |
+| 寄存器与时序 | 新增含 36 项寄存器写入的模式表，配置水平与垂直合并读出、初始快门、时钟和 CSI-2 时序。设置 HMAX 为 550、VMAX 为 2250，对应约 16.67 ms 帧周期 |
+| 模式注册与匹配 | 在 `supported_modes` 注册四通道 RAW12 模式，调整 `imx415_find_best_fit()`，相同格式再次协商时保留已选的 60 FPS 模式 |
+| 帧间隔接口 | 实现 `imx415_s_frame_interval()`，通过 `VIDIOC_SUBDEV_S_FRAME_INTERVAL` 在停流时选择 30 或 60 FPS。出流期间返回 `-EBUSY`，互斥锁保护模式切换 |
+| V4L2 控件联动 | 在 `imx415_apply_mode()` 中同步更新水平消隐、垂直消隐、曝光范围、链路频率与像素速率。60 FPS 模式的默认 VBLANK 为 1153 行，默认帧长下曝光上限为 2242 行 |
+
+配套的 RKAIQ 服务仅在 60 FPS 模式下固定帧率，曝光与增益仍自动调节。[IQ 适配工具](tools/prepare_imx415_iq.py) 保留原有 4K 表并补充 1080p 镜头阴影校正配置。
+
+[仓库驱动对照稿](bsp/imx415.c) 和实测 SDK 的链路频率菜单存在差异。移植前请核对 [IMX415 板级适配说明](docs/IMX415_1080p60.md)。
+
+### 2.2 双路采集与推理解耦
+
+主路显示和副路推理共用[单槽队列](src/preview_worker.hpp)的调度逻辑。工作线程繁忙时，新帧替换尚未处理的待选帧，正在处理的缓冲保持有效。采集线程统一执行 `DQBUF` 和 `QBUF`，避免慢速推理长期占用 ISP 的采集缓冲。
+
+### 2.3 YOLOv8n 推理与检测框映射
+
+1. **输入预处理**　[推理模块](src/inference/yolo_detector.cpp) 通过 `rknn_set_io_mem` 绑定模型输入缓冲。RGA 把 640×360 的 NV12 图像旋转并转为 360×640 的 RGB888，直接写入缓冲中央。左右各 140 像素的灰边只需初始化一次。
+2. **NPU 推理**　RKNN Runtime 加载 `model/yolov8n.rknn`。程序在启动时校验 640×640 输入和 3 个尺度的 9 个 INT8 输出张量。替换模型时需核对检测头布局和类别顺序。
+3. **结果映射**　[后处理模块](third_party/yolov8/postprocess.cc) 解码候选框，执行非极大值抑制（NMS），去除水平补边后将坐标放大 3 倍，映射到 1080×1920 竖屏。类别名称取自 [COCO 标签表](model/coco_80_labels_list.txt)。[目标跟踪模块](src/inference/detection_tracker.hpp) 根据检测框重叠程度关联相邻结果，平滑位置并抑制类别标签频繁切换。
+
+模型、标签和 RKNN 依赖来自正点原子 RK3568 配套的 YOLOv8 例程。后处理基于该例程精简，仅支持本项目的 RK3568 量化模型。三个尺度分别为 80×80、40×40 和 20×20，每个尺度包含 64 通道边框分布、80 通道类别分数和 1 通道分数汇总。置信度阈值为 0.25，NMS 的 IoU 阈值为 0.45，每帧最多返回 128 个框。
+
+### 2.4 异步 OSD 与双图层显示
+
+视频层采用 **NV12 双缓冲**，图形层采用 **ARGB8888 三缓冲**。Cairo 绘制检测框，Qt 绘制帧率信息和触摸控件。[OSD 线程](src/display/osd_worker.hpp) 在空闲缓冲上更新图层，显示线程取最新完成的图层。绘制未完成时沿用上一层，视频继续刷新。
+
+### 2.5 模式切换与启动恢复
+
+[Qt 界面](src/ui/camera_ui.cpp) 在切换帧率时先停流，再由[模式管理模块](src/ui/camera_mode.hpp) 配置传感器、ISP、两路裁切和 3A 服务。预热期间检查白平衡增益及统计模块，连续三次异常时停流并重启 3A，最多重试一次。正常退出后恢复启动时的模式与裁切。
+
+---
+
+## 三、目录结构
+
+```text
+camera-display/
+├── bsp/                         # 板级适配参考
+│   ├── imx415.c                 # IMX415 驱动对照源码
+│   ├── imx415.config            # 内核配置片段
+│   └── rk3568-atk-imx415.dtsi   # 摄像头设备树片段
+├── model/
+│   ├── yolov8n.rknn             # RK3568 量化模型
+│   └── coco_80_labels_list.txt  # COCO 80 类标签
+├── third_party/
+│   ├── rknn/
+│   │   ├── include/rknn_api.h
+│   │   └── lib/aarch64/librknnrt.so
+│   └── yolov8/
+│       ├── postprocess.cc       # RK3568 INT8 解码与 NMS
+│       └── postprocess.h        # 输出结构与解码接口
+├── src/
+│   ├── capture/                 # V4L2、DMA-BUF 和帧统计
+│   ├── display/                 # RGA、DRM/KMS 和异步 OSD
+│   ├── inference/
+│   │   ├── yolo_detector.cpp    # 副路调度、RGA 预处理与 RKNN 推理
+│   │   ├── yolo_detector.hpp    # 检测接口
+│   │   └── detection_tracker.hpp # 检测结果跟踪
+│   ├── ui/                      # Qt 界面与模式切换
+│   ├── main.cpp                 # 程序入口和命令行参数
+│   ├── preview_worker.hpp       # 最新帧队列与缓冲归还
+│   └── pipeline_profile.hpp     # 分阶段性能统计
+├── scripts/
+│   ├── build.sh                 # AArch64 交叉编译
+│   └── deploy.sh                # ADB 部署
+├── tools/
+│   └── prepare_imx415_iq.py     # 生成 1080p LSC 配置
+├── docs/
+│   ├── PROJECT_CONTEXT.md       # 构建环境与硬件映射
+│   ├── IMX415_1080p60.md        # 传感器、ISP 和屏幕适配
+│   └── TEST_RESULTS.md          # 测试方法与实测数据
+├── CMakeLists.txt
+└── README.md
+```
+
+---
+
+## 四、使用方式
+
+### 4.1 硬件与软件环境
+
+| 项目 | 参考配置 |
+| --- | --- |
+| 主控与相机 | ATK-DLRK3568、Sony IMX415、四通道 MIPI CSI-2 |
+| 显示与触摸 | 1080×1920 MIPI DSI 屏、GT9xx |
+| 系统 | Rockchip Linux 5.10.160、Buildroot、RKISP、RKAIQ、RKNPU |
+| 板端依赖 | libdrm、librga、Qt 5 Gui（offscreen）、Cairo、中文字体、media-ctl、v4l2-ctl |
+| 主机依赖 | Linux、Buildroot AArch64 工具链、CMake ≥ 3.13、ADB（部署时使用） |
+| 模型与运行库 | 项目内的 `model/` 与 `third_party/rknn/` |
+
+### 4.2 设备树与视频节点
+
+首次适配时，参考 [设备树片段](bsp/rk3568-atk-imx415.dtsi) 和 [内核配置](bsp/imx415.config)，核对 IMX415、CSI-2 D-PHY 和 RKISP 之间的连接。应用构建脚本只编译用户态程序。60 FPS 需要提前完成传感器、IQ、3A 服务和屏幕时序适配。
+
+在板端检查媒体拓扑与视频节点。
 
 ```sh
+media-ctl -p
 v4l2-ctl --list-devices
-media-ctl -d /dev/media0 -p
 ```
 
-### 2. 构建与部署
-
-在宿主机的仓库根目录执行。构建脚本默认从 `~/rk3568_linux5.10_sdk` 查找工具链，SDK 在其他位置时可设置 `RK3568_SDK`。
-
-```sh
-./tools/build_rk3568.sh
-adb devices
-./tools/deploy_rk3568.sh BOARD_SERIAL
-```
-
-将 `BOARD_SERIAL` 替换为 `adb devices` 列出的板端序列号。程序默认构建到 `/tmp/course-camera-build/camera_app`，部署脚本校验开发板型号后，将程序安装到板端的 `/tmp/course-camera/camera_app`。
-
-若只需要在 Linux 宿主机编译采集程序，可关闭预览依赖。
-
-```sh
-cmake -S . -B build -DCOURSE_BUILD_DISPLAY_ONCE=OFF
-cmake --build build
-```
-
-### 3. 采集与预览验证
-
-在开发板上执行。预览前确保应用能取得 DRM master。
-
-```sh
-cd /tmp/course-camera
-./camera_app --mode preview --path portrait --async --osd --duration 60
-./camera_app --mode capture --frames 60 --save-frame sample.nv12
-./camera_app --mode preview --path cpu --duration 20
-./camera_app --mode preview --path nv12 --duration 20
-./camera_app --mode preview --path rga --duration 20
-./camera_app --mode preview --path nv12 --async --osd --duration 60
-```
-
-采集默认使用 `/dev/video0`。预览默认使用 `/dev/dri/card0`，也可用 `--device` 和 `--drm-device` 指定实际节点。重复保存时请换一个文件名，已有样帧会被保留。运行中按 Ctrl+C 退出。
-
-预览结束后会输出 `displayed`、`display_fps`、`gaps`、`errors` 和 `timeouts`。`cpu_mean_ms` 统计 CPU 路径每个显示帧的拷贝与软件处理耗时，`rga_mean_ms` 统计 RGA 路径的处理耗时，翻页等待单独计时。在已解除 RKAIQ 帧率限制的实板上，竖屏异步预览带状态条运行 65 秒，采集和显示各 1951 帧，RGA 平均耗时 4.988 ms，未见序号缺口、主动跳帧、错误帧或超时。
-
-## 实现说明
-
-图像经 `IMX415 → CSI-2 / D-PHY0 → RKISP` 进入 V4L2 采集缓冲。硬件预览路径通过 DMA-BUF 将采集缓冲交给下游设备。CPU 路径通过 V4L2 MMAP 读取像素，导出的 DMA-BUF fd 用于同步 CPU 读访问。
-
-| 路径 | 运行模式 | 数据传输和缓冲归还时机 |
-| --- | --- | --- |
-| V4L2 → RGA → DRM | `preview --path portrait` | 竖屏全视野，RGA 将完整 1080p 图像旋转并写入两块交替显示的 NV12 缓冲，处理完成后归还源帧 |
-| V4L2 → RGA → DRM | `preview --path portrait-rgb` | 竖屏对照路径，由 RGA 同时旋转并转换为 XRGB8888 |
-| V4L2 → CPU → DRM | `preview --path cpu` | 传统 CPU 拷贝基线。CPU 将 `3840×2160 NV12` 中的裁切区域逐行拷贝到中间缓冲，软件缩放并转色为 `1080×1920 XRGB8888`，直接写入 DRM 显示缓冲。处理完成后归还采集缓冲，旧显示缓冲在翻页完成后恢复可写 |
-| V4L2 → DRM | `preview --path nv12` | 共享采集缓冲的零拷贝直显。DRM overlay 直接从 ISP 输出的 `1080×1920 NV12` 采集缓冲扫描，收到下一帧的翻页完成事件后归还上一帧的采集缓冲 |
-| V4L2 → RGA → DRM | `preview --path rga` | 无 CPU 像素拷贝的硬件加速通路。RGA 读取 `3840×2160 NV12` 源缓冲，将处理后的 `1080×1920 XRGB8888` 写入独立的 DRM 显示缓冲。RGA 同步处理结束后归还采集缓冲，旧显示缓冲在翻页完成后恢复可写 |
-| 仅采集 | `capture` | 应用取帧并统计，随后归还采集缓冲 |
-| 保存 NV12 文件 | `capture --save-frame PATH` | 涉及 CPU 访问与文件写入。应用映射采集缓冲，通过 `DMA_BUF_IOCTL_SYNC` 同步 CPU 读访问，并用 `write()` 保存原始 NV12，随后归还采集缓冲 |
-
-### 异步调度与状态条
-
-五条预览路径均支持独立开关 `--async` 和 `--osd`。默认同步预览使用 4 个采集缓冲，NV12 同步直显叠加状态条时申请 5 个。异步模式申请 6 个，主线程负责取帧和还帧，显示线程负责处理、提交和等待翻页。显示繁忙时，主线程只替换尚未取走的待显示帧。直显仍须等翻页完成才能释放旧帧。退出时先处理最后的待显示帧并等待显示线程结束，再解绑图层、回收缓冲。
-
-`capture_fps` 按驱动时间戳计算，`display_fps` 按运行时间统计。正常结束时 `captured = displayed + skipped + errors`。`skipped` 是应用主动替换的帧数，`gaps` 是采集序号缺口。两者分别计数。状态条每秒左右更新一次，首个统计窗口内帧率显示为 `--`。
-
-仅启用状态条时，视频使用空闲 overlay，主图层显示两块交替更新的 ARGB8888 小缓冲。Cairo 只绘制左上角的状态条（竖屏 704×80，横屏 80×704），视频和状态条一起通过 DRM Atomic 提交。若缺少可用图层或原子检查失败，程序报错退出。退出时恢复原图层，若 BSP 已释放开机 Logo 则解绑并交还系统显示。
-
-## 命令行选项
-
-| 选项 | 用途 |
+| 节点 | 作用 |
 | --- | --- |
-| `--mode capture\|preview` | 运行模式，默认 `capture` |
-| `--device PATH` | 采集设备，默认 `/dev/video0` |
-| `--frames N`、`--width N`、`--height N` | 采集模式的帧数和输出尺寸，默认尺寸为 `1920×1080` |
-| `--duration SECONDS` | 运行时长。预览默认 10 秒，支持 1 至 1800 秒 |
-| `--save-frame PATH` | 在采集模式保存一帧原始 NV12 |
-| `--path portrait\|portrait-rgb\|cpu\|nv12\|rga`、`--drm-device PATH` | 预览路径与 DRM 设备，默认 `portrait` 和 `/dev/dri/card0` |
-| `--crop LEFT,TOP,WIDTH,HEIGHT` | 指定源画面裁切区域 |
-| `--async` | 仅预览，启用采集与显示分线程调度 |
-| `--osd` | 仅预览，启用独立的 DRM 状态图层 |
-| `--yolo` | 推理版竖屏实时检测，使用 `/dev/video0` 和 `/dev/video1`，自动启用异步预览和 OSD |
-| `--help` | 查看使用说明 |
+| `/dev/video0` | RKISP MainPath，主路预览 |
+| `/dev/video1` | RKISP SelfPath，副路推理 |
+| `/dev/dri/card0` | DRM/KMS 显示 |
+| `/proc/rkisp-vir0` | ISP 输入、帧率、丢帧计数和 3A 模块状态 |
 
-竖屏 `portrait` 和 `portrait-rgb` 使用完整视野，不接受 `--crop`。横屏 `nv12`、`rga` 和 `cpu` 的默认裁切均为 `1316,8,1206,2144`。坐标和尺寸须为偶数，区域须位于 `3840×2160` 内，且宽高比为 `9:16`。
+以上为参考板的设备映射。不同 BSP 的枚举结果可能变化，详见[板端环境](docs/PROJECT_CONTEXT.md)。
 
-## YOLOv8n 实时检测
+### 4.3 编译与部署
 
-双路 YOLO 的既有基线使用 IMX415 4K RAW10。原生 1080p RAW12 的近黑偏绿问题已通过补齐 IQ 中的 LSC 分辨率配置解决，1080p30 与切回 4K30 已通过基本画面验证；早期黑条和 IOMMU 页错误的历史记录不作为本次 LSC 根因结论。当前应用不自动切换传感器模式，手动切换与 IQ 适配步骤见[实施文档](./docs/IMX415_1080p60.md)。
-
-在主机项目根目录执行以下命令构建推理版，替代上面的普通构建步骤。需要正点原子配套例程、`unzip` 和 RK3568 SDK。将 BOARD_SERIAL 换成开发板序列号。
+在 [scripts/build.sh](scripts/build.sh) 开头设置 SDK 目录 `sdk`、输出目录 `out` 和并行任务数 `jobs`。在项目根目录直接构建，无需传入参数。
 
 ```sh
-./tools/build_selfpath.sh "$HOME/Alientek_Documents/01、程序源码/01、AI例程/01、源码/10_yolov8/yolov8.zip" /tmp/course-yolo-live
-./tools/deploy_rk3568.sh BOARD_SERIAL /tmp/course-yolo-live
+./scripts/build.sh
 ```
 
-板端从程序目录启动，以便读取 `model/` 下的模型和标签。按 Ctrl+C 可提前退出。板端 `/tmp` 在重启后可能清空，届时需重新部署。
+[CMake](CMakeLists.txt) 将项目内的 YOLOv8 后处理源码编入 `camera_app`，并复制模型、标签和 AArch64 运行库。构建结果默认位于 `/tmp/camera-yolo-build`，包含 `camera_app`、`librknnrt.so` 和 `model/`。部署时将 `BOARD_SERIAL` 替换为实际序列号。若修改了 `out`，将新目录作为部署脚本的第二个参数。
+
+```sh
+adb devices
+./scripts/deploy.sh BOARD_SERIAL
+```
+
+部署目录为板端 `/tmp/course-camera`，重启后可能清空。部署脚本不会配置开机启动或覆盖参考板的持久安装。
+
+### 4.4 Qt 触摸操作
+
+退出占用摄像头或 DRM 的其他程序，保持 RKAIQ 运行。参考板开机运行的是 `/opt/course-camera` 下的持久安装。验证新构建时，先在触摸屏退出旧程序，再启动调试目录中的程序。手动启动时，在板端进入包含 `model/` 的程序目录。
 
 ```sh
 cd /tmp/course-camera
-./camera_app --mode preview --yolo --duration 60
+./camera_app --ui
 ```
 
-主路保留 NV12 竖屏预览。副路采集线程从 `/dev/video1` 持续读取 640×360 NV12。单槽队列只保留最新待推理帧，采集线程及时归还被替换的旧帧。推理线程完成同步 RGA 后即可交还源帧，再运行 RKNN。RGA 逆时针旋转 90° 并转为 360×640 RGB888，左右各填充 140 像素，形成 640×640 模型输入。后处理去除补边，坐标乘 3 并限制在 1080×1920 内。
+| 屏幕操作 | 终端按键加回车 | 行为 |
+| --- | --- | --- |
+| 启动 / 停止预览 | `p` | 打开主路或释放相机返回待机 |
+| 开启 / 关闭检测 | `d` | 待机时可直接进入检测。预览中切换只启停副路，关闭时清除检测框 |
+| 切到 60 帧 / 切到 30 帧 | `f` | 在 1080p Binning 60 与 30 之间切换，保留原来的待机、预览或检测状态 |
+| 退出 | `q` 或 Ctrl+C | 停流、解绑图层。若切换过帧率则恢复启动模式及两路裁切 |
 
-OSD 线程读取最新结果，把状态条、边框和标签绘制到空闲的 ARGB8888 图层。完整检测使用三块 OSD 缓冲，视频仍用两块 NV12 旋转缓冲。显示线程在 RGA 完成后取已画好的图层，随视频一起提交 DRM Atomic。没有更新时沿用当前图层，翻页确认后再复用旧缓冲。
+界面沿用当前输入模式。若从 4K30 启动，先点“切到 60 帧”，再点“开启检测”。切回 30 帧使用 1080p30，正常退出后恢复 4K30。
 
-框标签显示跟踪 ID。副路按相邻检测框的重叠程度关联目标，随移动幅度调整坐标平滑强度。连续三次未匹配时清除旧框。候选类别连续出现四次后才更新标签。相近目标交叉或快速移出旧框时，ID 可能改变。检测与视频异步，快速移动时框可能略滞后。程序输出的 `yolo samples` 是推理次数，`hits` 是有目标的推理次数。`selfpath` 行的 `skipped` 是副路主动替换的帧数，`gaps` 是采集序号缺口。正常退出时副路 `captured = skipped + samples`。退出时输出同一跟踪目标的原始类别变化次数和实际标签变化次数。
+### 4.5 命令行调试
 
-构建目录还保留独立副路测试程序 `selfpath_yolov8n`，需要时可单独传到同一板端目录运行。它预热 30 帧后每 3 帧检测一次，共 80 次。运行推理预览时请勿同时启动该工具占用副路。
+命令行沿用当前传感器模式。`--path` 仅选择显示路径，默认为 `rga`。Qt 和 YOLOv8n 均使用该路径。
 
-### OSD 同步与异步对照
+| `--path` | 图像处理 | 显示缓冲 |
+| --- | --- | --- |
+| `cpu` | CPU 从 4K NV12 中拷贝裁切区域，软件缩放并转色 | XRGB8888 双缓冲 |
+| `dmabuf-direct` | ISP 裁切、缩放，DRM 通过 DMA-BUF 直接扫描采集缓冲 | 复用 V4L2 的 NV12 缓冲 |
+| `rga` | ISP 输出全视野 1920×1080，RGA 旋转 270°，保留 NV12 | NV12 双缓冲 |
 
-在板端程序目录分别运行两轮，尽量保持相同目标和运动幅度。默认检测走异步绘制，同步对照开关仅在性能统计开启时生效。
+在 4K30 输入下分别运行以下命令，保持调度方式和测试时长一致。`cpu` 与 `dmabuf-direct` 使用相同的默认裁切区域，可通过 `--crop` 修改。`rga` 保留全视野，不接受 `--crop`。三组结果用于比较整条预览路径的开销，处理的像素数量和视野不同。
 
 ```sh
-COURSE_PROFILE=1 COURSE_PROFILE_SYNC_OSD=1 ./camera_app --mode preview --yolo --duration 60
+./camera_app --mode preview --path cpu --async --duration 60
+./camera_app --mode preview --path dmabuf-direct --async --duration 60
+./camera_app --mode preview --path rga --async --duration 60
+```
+
+其他常用命令包括采集验证和开启推理时的分段计时。
+
+```sh
+./camera_app --help
+./camera_app --mode capture --frames 300
 COURSE_PROFILE=1 ./camera_app --mode preview --yolo --duration 60
 ```
 
-`main_osd_redraw` 统计实际绘制耗时，异步时这段耗时发生在绘制线程。`main_osd` 统计视频线程中提交绘制请求或同步绘制的耗时。`main_worker_redraw` 表示随视频提交了新图层的帧。`osd_result_to_flip` 从推理结果发布计到对应图层翻页确认，不含采集和推理。对比时同时检查 `profile osd` 中的绘制次数和平均框数、`osd_updates` 和漏刷新数。异步模式首帧提交预绘状态条，未提交的旧图层可被覆盖，绘制次数与提交次数可能不同。
+开启 `COURSE_PROFILE=1` 后，可分别加 `COURSE_PROFILE_SYNC_OSD=1` 或 `COURSE_PROFILE_NO_BOXES=1` 对照同步绘制和不画框时的性能。统计采样会占用内存，建议限定时长。
 
-## 项目文件
+`gaps` 表示采集序号缺口，`skipped` 表示应用主动替换待处理帧。Qt 主路结合时间戳将相邻跳号后重号单列为 `sequence_pairs`。显示帧率与推理帧率独立统计。
 
-| 文件 | 用途 |
-| --- | --- |
-| [src/main.cpp](./src/main.cpp) | 参数解析、采集入口和统计 |
-| [src/v4l2_capture.cpp](./src/v4l2_capture.cpp) | V4L2 配置、采集队列和 DMA-BUF 导出 |
-| [src/display_preview.cpp](./src/display_preview.cpp) | CPU 与 RGA 图像处理、DRM/KMS 显示和翻页同步 |
-| [src/preview_worker.hpp](./src/preview_worker.hpp) | 单槽待显示队列、显示线程和槽位归还 |
-| [src/osd_worker.hpp](./src/osd_worker.hpp) | 独立绘制线程与 OSD 三缓冲归属 |
-| [src/preview_osd.hpp](./src/preview_osd.hpp) | 状态条和检测框绘制 |
-| [src/yolo_detector.cpp](./src/yolo_detector.cpp) | 副路采集、RGA 预处理、RKNN 推理和结果发布 |
-| [inc/](./inc/) | 采集和预览的头文件 |
-| [bsp/](./bsp/) | 设备树片段、内核配置及 IMX415 驱动源码 |
-| [tools/](./tools/) | RK3568 交叉编译与 ADB 部署脚本 |
-| [CMakeLists.txt](./CMakeLists.txt) | 应用构建规则 |
+### 4.6 测试验证
+
+切换至 1080p60 并开启检测。屏幕顶部显示采集、显示和推理帧率，画面中叠加检测框、类别与跟踪编号。可在另一个终端检查 ISP、显示图层及 NPU 负载。
+
+```sh
+cat /proc/rkisp-vir0
+cat /sys/kernel/debug/dri/0/summary
+cat /sys/kernel/debug/rknpu/load
+```
+
+当前后处理已通过 RK3568 离线对照。37 组输入共输出 72 个框，与厂商原版逐框一致。详见[后处理验证](docs/TEST_RESULTS.md#5-yolov8n-后处理一致性)。
+
+当前版本在 1080p60 模式下完成三轮 Qt 实机复测，每轮有效采集超过 70 秒。帧率单位为 FPS。
+
+| 测试场景 | 主路采集 | 副路采集 | 显示 | 推理 |
+| --- | ---: | ---: | ---: | ---: |
+| 纯预览 | 60.00 | — | 59.87 | — |
+| 待机开启检测 | 60.00 | 60.00 | 59.79 | 20.23 |
+| 停止后再次检测 | 60.00 | 60.00 | 59.80 | 20.21 |
+
+两轮检测平均每次重绘约 1 个框，均达到显示 59.5 FPS、推理 15 FPS 的目标。主路无错误帧或超时，第一轮检测的副路记录到 3 个序号缺口。详见[测试报告](docs/TEST_RESULTS.md)中的计数说明与适用范围。

@@ -1,89 +1,68 @@
-# 项目环境信息
+# RK3568 构建与板端环境
 
-维护日期：2026-12-18。用于跨对话复用环境信息，不替代 README 和实施计划。仅在相关信息变化或经核实补充时更新。
+本文列出复现实验所需的工具、依赖和设备映射。硬件配置见 [IMX415 适配](IMX415_1080p60.md)，采集、显示和推理结果见[测试报告](TEST_RESULTS.md)。
 
-## 宿主机与构建
+## 构建与依赖
 
-以下路径已在宿主机确认存在；构建和部署默认值已对照仓库脚本。
+参考系统为 ATK-DLRK3568、Rockchip Linux 5.10.160 和 Buildroot。主机使用 CMake 3.13 或更高版本和 Buildroot 交叉工具链，部署时使用 ADB。YOLOv8n 推理依赖位于项目目录内。
 
-| 项目 | 路径或入口 |
+| 项目 | 路径或默认值 |
 | --- | --- |
-| 项目目录 | `/home/leslie/Course_Project` |
-| SDK 目录 | `/home/leslie/rk3568_linux5.10_sdk`；构建脚本可通过 `RK3568_SDK` 覆盖 |
-| 交叉编译器 | SDK 下 `buildroot/output/rockchip_atk_dlrk3568/host/bin/aarch64-buildroot-linux-gnu-g++` |
-| SDK 内核驱动 | SDK 下 `kernel/drivers/media/i2c/imx415.c` |
-| SDK IQ 源文件 | SDK 下 `external/camera_engine_rkaiq/rkaiq/iqfiles/isp21/imx415_CMK-OT1522-FG3_CS-P1150-IRC-8M-FAU.json`；持久保存适配应同步这里 |
-| Buildroot IQ 构建副本 | SDK 下 `buildroot/output/rockchip_atk_dlrk3568/build/camera-engine-rkaiq-1.0/rkaiq/iqfiles/isp21/` 中同名 JSON；增量安装可能继续使用该副本 |
-| Buildroot 根文件系统 IQ | SDK 下 `buildroot/output/rockchip_atk_dlrk3568/target/etc/iqfiles/` 中同名 JSON；是镜像生成目录，不替代源文件 |
-| 仓库驱动对照文件 | `bsp/imx415.c`；不代表 SDK 或板端已同步 |
-| 默认构建目录 | 宿主机 `/tmp/course-camera-build` |
-| 构建入口 | `./tools/build_rk3568.sh` |
-| 部署入口 | `./tools/deploy_rk3568.sh BOARD_SERIAL` |
-| 1080p LSC 候选生成 | `python3 tools/prepare_imx415_iq.py INPUT.json OUTPUT.json`；从板端取回实际 IQ 文件作输入，输出到独立文件，不自动部署 |
+| SDK | [构建脚本](../scripts/build.sh) 内的 `sdk`，默认 `$HOME/rk3568_linux5.10_sdk` |
+| 交叉工具链 | SDK 下 `buildroot/output/rockchip_atk_dlrk3568/host/bin/aarch64-buildroot-linux-gnu-g++` |
+| 构建 | `./scripts/build.sh`，在脚本开头设置 `sdk`、`out` 和 `jobs` |
+| 部署 | `./scripts/deploy.sh BOARD_SERIAL [OUTPUT]`，如修改 `out`，请显式传入对应目录 |
+| YOLOv8 后处理 | `third_party/yolov8/postprocess.cc` 编入 `camera_app`，`postprocess.h` 定义 9 个 INT8 输出的解码接口 |
+| RKNN | `third_party/rknn/include/rknn_api.h` 用于编译，`third_party/rknn/lib/aarch64/librknnrt.so` 复制到程序同级目录 |
+| 模型与标签 | `model/yolov8n.rknn`、`model/coco_80_labels_list.txt`，部署时保留相对路径 |
+| 构建输出 | 主机 `/tmp/camera-yolo-build`，含 `camera_app`、`librknnrt.so` 和 `model/` |
+| 调试部署 | 板端 `/tmp/course-camera`，重启后可能清空。不会替换持久安装 |
+| Qt | SDK sysroot 下 `usr/include/qt5`，板端 `/usr/lib/qt/plugins/platforms/libqoffscreen.so` |
 
-仓库驱动修改不会自动应用到 SDK 或板端；内核编译、烧录按开发者实际操作确认。
+使用 `adb devices` 确认序列号。部署脚本检查设备树型号 `Alientek ATK-DLRK3568 Board`。启动时工作目录必须包含模型和标签。详见 [README](../README.md)。
 
-已核对 `buildroot/package/rockchip/camera-engine-rkaiq/camera-engine-rkaiq.mk`：源目录为 `external/camera_engine_rkaiq`，当前配置为 RK3568/ISP21、直接安装 `isp21/*.json`，未启用 IQ 二进制转换。SDK IQ 源文件、Buildroot 构建副本、target 和板端四份 JSON 的 SHA-256 一致，均含 4K 和 1080p LSC。完整同步命令见实施文档；更新后须重新生成并烧录根文件系统镜像，仅重编内核不包含 IQ JSON。
+### 运行时依赖
 
-## 板端入口
-
-以下由本次板端输出确认。设备序列号、节点及实体编号可能随设备、内核和枚举变化，使用前按需复查。
-
-| 项目 | 已确认信息 |
+| 组件 | 用途 |
 | --- | --- |
-| 开发板 | 正点原子 ATK-DLRK3568，RK3568 + IMX415 |
-| 部署脚本校验型号 | `Alientek ATK-DLRK3568 Board` |
-| 本次 ADB 序列号 | `971fd458b2dc62b0`；用 `adb devices` 复查 |
-| 默认部署程序 | `/tmp/course-camera/camera_app`；重启后可能丢失，需重新部署 |
-| 主路 / 副路 | `/dev/video0` / `/dev/video1` |
-| Sensor | `/dev/v4l-subdev3`，实体 `76`，名称 `m00_b_imx415 4-001a-1` |
-| ISP | `/dev/v4l-subdev0`，实体 `1`，名称 `rkisp-isp-subdev` |
-| RKAIQ 程序 | `/usr/bin/rkaiq_3A_server` |
-| RKAIQ 服务源码 | SDK 下 `external/camera_engine_rkaiq/rkaiq_3A_server/rkaiq_3A_server.cpp` |
-| 实际加载的 IQ 文件 | `/etc/iqfiles/imx415_CMK-OT1522-FG3_CS-P1150-IRC-8M-FAU.json`；板端 RKAIQ 日志确认 |
-| 当前板端 IQ 配置 | 用户已部署脚本生成的 4K+1080p LSC 配置；两种输入模式均画面正常、LSC ON、30 FPS 已实测，共用 IQ 保留 isFpsFix=0、FpsValue=30 |
-| 板端 IQ 备份现状 | 用户保留 `.before-lsc-test` 原版备份（4K LSC、开启），已删除 `.before-1080p-lsc` 中间备份；后缀追加在实际 IQ 文件路径后，恢复前核实存在。另见 `.bak` 文件，具体内容和来源待核对 |
-| RKAIQ 服务脚本 | `/etc/init.d/S40rkaiq_3A`；切换前停流并执行 `stop`，设置模式和帧率后执行 `start` |
-| 3A 服务适配 | 已同步 SDK 源码、Buildroot 构建源码、target 和板端。板端原程序备份为 `/usr/bin/rkaiq_3A_server.before-imx415-60`，未重新生成镜像 |
-| ISP 状态入口 | `/proc/rkisp*` |
-| RKAIQ 日志获取 | 板端没有 `logread`；退出采集并停止服务后，可前台运行 `/usr/bin/rkaiq_3A_server 2>&1 \| tee /tmp/rkaiq-binning.log`；结束前台调试后再通过服务脚本 `start` 恢复 |
-| 显示状态入口 | `/sys/kernel/debug/dri/0/summary`、`/sys/kernel/debug/dri/0/state` |
-| DSI 屏幕 | `DSI-1`，本次 connector ID 为 `180`，DRM 驱动名 `rockchip` |
-| 屏幕模式 | `1080×1920p60`，总时序 1144×1943。DTS 请求 133.368 MHz，板端启动时 `dclk_vop1` 报告 133.300 MHz，推算约 59.97 Hz。原厂 121 MHz 约 54.44 Hz |
-| LCD 时序入口 | SDK 下 `kernel/arch/arm64/boot/dts/rockchip/rk3568-atk-evb1-ddr4-v10.dtsi` 的 `dsi1_timing0`，由 `rk3568-lcds.dtsi` 的 1080P 分支选中 |
-| DSI 链路 | 板端 `dsi@fe070000`，VP1、RGB888、4 lane，未指定 `rockchip,lane-rate`。可通过 `/sys/kernel/debug/clk/clk_summary` 查看 `dclk_vop1` |
-| 已安装测试工具 | `media-ctl`、`v4l2-ctl`、`gst-launch-1.0`、`gst-inspect-1.0`、`modetest`、`ffplay` |
+| `model/yolov8n.rknn` | 单路 640×640 RGB888 输入，9 个 INT8 输出张量 |
+| `model/coco_80_labels_list.txt` | COCO 类别索引与标签映射 |
+| `librknnrt.so` | 随应用部署的 AArch64 RKNN 运行库，通过 ELF 的 `$ORIGIN` 加载 |
+| Qt 5 Core / Gui、Cairo、中文字体 | 触摸界面、状态栏、检测框和文字 |
+| libdrm、librga、RKAIQ | 显示提交、硬件图像处理和 ISP 自动控制 |
+| media-ctl、v4l2-ctl | 媒体拓扑查询、传感器格式和帧间隔配置 |
 
-## 调试时必须注意
+## 已验证的硬件映射
 
-- Sensor 模式切换需停流，并同步配置 ISP 格式和裁切；`camera_app --mode capture/preview` 仅选择应用运行方式。
-- 原厂 Binning 30 模式为 `SGBRG12_1X12/1944x1097`，ISP 从 `(12,8)` 裁出 `1920×1080`；4K 恢复步骤见[实施计划](IMX415_1080p60.md)。不要把本次选择的模式当成下次启动后的固定状态。
-- 3A 启动时读取 IMX415 的 RAW12 1944×1097 模式和帧间隔，仅在 60 FPS 时向 AE 请求固定帧率。Binning 30 和 60 实测 VBLANK 分别为 2068 和 1153，切换时显式设置帧率并核对采集结果。
-- 板端 GStreamer 带定制 RGA 加速。做软件路径对照时使用 `GST_VIDEO_FLIP_USE_RGA=0 GST_VIDEO_CONVERT_USE_RGA=0`；旋转使用 `videoflip video-direction=90l`，并核对输出尺寸。
-- 本次独立 NV12 显示需使用 `kmssink driver-name=rockchip connector-id=180 force-modesetting=false`；强制主图层的相机 NV12 管线曾协商失败。RGB 测试图可使用 `force-modesetting=true`。
-- RAW12 Binning 的近黑偏绿问题已定位到 LSC 配置。补齐 1080p LSC 后，用户确认 1080p30 和切回 4K30 均画面正常、LSC ON、30 FPS。完整画质及长期稳定性尚未验收；双向切换、IQ 部署及回滚命令见[实施文档](IMX415_1080p60.md)。
-- 原 IQ 开启 LSC 时持续报告 `ALSC:E:can't find 1920x1080 in lscResName`；SDK 同名原始 IQ JSON 的 `main_scene[0].sub_scene[0].scene_isp21.lsc_v2.common.resolutionAll` 仅有 `3840x2160`。当前板端已补齐 1080p LSC，并恢复启用，不再处于全局关闭 LSC 的临时状态。
-- 仓库提供离线 LSC 适配脚本：保留原 4K 配置，新增 1080p 八段网格 X=`[120]×8`、Y=`[67,68]×4`，复制 4K 表并仅修改其分辨率前缀及 resolution，更新条目数并启用 LSC。参考 IQ 共 21 张 4K 表，生成后共 42 张；光源引用后缀不变。1080p 系数复用 4K 标定数据，已通过基本画面验证，不等同于 Binning 专用标定；脚本只生成候选文件。
-- 早期周期性黑带在相机采集文件中可见，RGB/NV12 固定测试图正常；RKAIQ 重启后黑带转为近黑偏绿。黑带与 LSC 的因果关系尚未单独验证，不等同于当前近黑偏绿问题的已确认结论。
-- 本地 SDK 的 RKAIQ 服务源码将 prepare 尺寸默认设为 `2688×1520`，本次未修改。已核对 LSC 实际尺寸来源：`CamHwIsp20::getSensorModeData()` 读取 ISP pad0 裁切 → `snsDes.isp_acq_width/height` → `RkAiqHandle::configInparamsCom()` 的 `sns_op_width/height` → LSC prepare 拼接分辨率名称。不是由应用 NV12 输出尺寸或 Python 脚本向运行中的 AIQ 直接传参；详细代码导读见实施文档。
+节点可能随内核和枚举顺序变化。通过 `media-ctl -p`、`v4l2-ctl --list-devices` 和 `cat /proc/bus/input/devices` 核对。
 
-## 信息缺失时的查询命令
+| 硬件 | 实测配置 |
+| --- | --- |
+| 相机 | IMX415，MIPI CSI-2 四通道，D-PHY0 |
+| 主路 / 副路 | `/dev/video0` 1920×1080 NV12、`/dev/video1` 640×360 NV12 |
+| 传感器 / ISP | 本板曾枚举为 `/dev/v4l-subdev3`、`/dev/v4l-subdev0`，Qt 按实体名查询 |
+| ISP 状态 | 采集中读 `/proc/rkisp-vir0`，检查帧率、frameloss、ErrCnt 和 3A 模块 |
+| 显示 | `/dev/dri/card0`，DSI-1，VP1，1080×1920，实测约 59.97 Hz |
+| 显示状态 | `/sys/kernel/debug/dri/0/summary`、`/sys/kernel/debug/dri/0/state` |
+| 触摸 | `dsi1_ts_gt9xx`，BTN_TOUCH、ABS_MT_POSITION_X/Y |
+| 3A | `/etc/init.d/S40rkaiq_3A start` 或 `stop`，进程 `rkaiq_3A_server` |
 
-宿主机：
+### 数据布局
+
+主路输出 1920×1080 NV12，旋转后有效区域为 1080×1920。参考板的 DRM 视频层实测行跨度为 1088 字节，UV 平面偏移为 2,088,960 字节。缓冲区寻址使用驱动返回的行跨度与偏移，避免将有效宽度作为行跨度。
+
+副路将 640×360 NV12 旋转为 360×640 有效区域，左右各补 140 像素，按 BT.601 全范围转换为 RGB888。模型坐标映射到竖屏时，横坐标减去 140 后乘 3，纵坐标直接乘 3，再裁剪至有效显示区域。实现见[推理模块](../src/inference/yolo_detector.cpp)。
+
+## 参考板的持久安装
+
+本板使用 Buildroot 的 `/etc/init.d/rcS`。独立启动脚本 `/etc/init.d/S99course-camera` 等待设备与 3A 就绪，在 `/opt/course-camera` 运行 `./camera_app --ui`。脚本只安装在参考板，仓库的部署脚本不配置开机启动。
+
+临时调试前，先在触摸界面退出或在板端执行以下命令。调试结束后可手动启动，下一次开机也会启动。
 
 ```sh
-adb devices
+/etc/init.d/S99course-camera stop
+# 调试结束后
+/etc/init.d/S99course-camera start
 ```
 
-板端：
-
-```sh
-media-ctl -p
-v4l2-ctl --list-devices
-v4l2-ctl -d /dev/v4l-subdev3 -L
-ps -ef | grep '[r]kaiq_3A_server'
-grep -l 'rkaiq_3A_server' /etc/init.d/* /etc/inittab 2>/dev/null
-modetest -M rockchip -c
-```
-
-ISP 运行状态在预览或采集期间读取 `cat /proc/rkisp*`。仅在相关任务需要时查询，核实后更新上方对应条目，不累积完整命令输出。
+只取消自启动时，先停止程序，再删除 `/etc/init.d/S99course-camera`。完全卸载时再删除 `/opt/course-camera`。不要删除系统 3A 服务。

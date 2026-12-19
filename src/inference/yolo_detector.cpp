@@ -2,8 +2,8 @@
 #include "detection_tracker.hpp"
 #include "pipeline_profile.hpp"
 #include "preview_worker.hpp"
-#include "v4l2_capture.hpp"
-#include "yolov8.h"
+#include "capture/capture_stats.hpp"
+#include "postprocess.h"
 #include <rga/im2d.hpp>
 #include <rga/rga.h>
 
@@ -16,7 +16,7 @@
 
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr unsigned side = 640, height = 360, padding = (side - height) / 2;
+constexpr unsigned side = yolo::side, height = 360, padding = (side - height) / 2;
 
 void check(bool ok, const char* operation)
 {
@@ -25,8 +25,9 @@ void check(bool ok, const char* operation)
 }
 
 struct Detector {
-    rknn_app_context_t app{};
-    rknn_tensor_attr input{}, outputs[9]{};
+    rknn_context ctx{};
+    std::string labels[yolo::classes];
+    rknn_tensor_attr input{}, outputs[yolo::outputCount]{};
     rknn_tensor_mem* rgb = nullptr;
     rga_buffer_handle_t target = 0;
     PipelineProfile import, release, rga, inference, post;
@@ -52,41 +53,36 @@ struct Detector {
         if (target)
             releasebuffer_handle(target);
         if (rgb)
-            rknn_destroy_mem(app.rknn_ctx, rgb);
-        if (app.rknn_ctx)
-            rknn_destroy(app.rknn_ctx);
-        deinit_post_process();
+            rknn_destroy_mem(ctx, rgb);
+        if (ctx)
+            rknn_destroy(ctx);
     }
 
     void start()
     {
-        std::ifstream labels("model/coco_80_labels_list.txt");
-        std::string line;
-        for (int i = 0; i < OBJ_CLASS_NUM; ++i)
-            check(std::getline(labels, line) && !line.empty(), "Missing COCO labels");
+        std::ifstream file("model/coco_80_labels_list.txt");
+        for (auto& label : labels)
+            check(std::getline(file, label) && !label.empty(), "Missing COCO labels");
         char path[] = "model/yolov8n.rknn";
-        auto& ctx = app.rknn_ctx;
-        check(init_post_process() == 0 && rknn_init(&ctx, path, 0, 0, nullptr) == 0, "Load YOLOv8n");
-        check(rknn_query(ctx, RKNN_QUERY_IN_OUT_NUM, &app.io_num, sizeof(app.io_num)) == 0 &&
-              app.io_num.n_input == 1 && app.io_num.n_output == 9, "Model layout");
+        rknn_input_output_num io{};
+        check(rknn_init(&ctx, path, 0, 0, nullptr) == 0, "Load YOLOv8n");
+        check(rknn_query(ctx, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)) == 0 &&
+              io.n_input == 1 && io.n_output == yolo::outputCount, "Model layout");
         check(rknn_query(ctx, RKNN_QUERY_INPUT_ATTR, &input, sizeof(input)) == 0 &&
-              input.fmt == RKNN_TENSOR_NHWC && input.dims[0] == 1 && input.dims[1] == side &&
+              input.fmt == RKNN_TENSOR_NHWC && input.n_dims == 4 &&
+              input.dims[0] == 1 && input.dims[1] == side &&
               input.dims[2] == side && input.dims[3] == 3 && input.w_stride == side &&
               input.size_with_stride == side * side * 3, "RGB layout");
-        for (unsigned i = 0; i < 9; ++i) {
+        for (unsigned i = 0; i < yolo::outputCount; ++i) {
             auto& attr = outputs[i];
             attr.index = i;
-            const unsigned channels[] = {64, 80, 1};
+            const unsigned channels[] = {64, yolo::classes, 1};
             check(rknn_query(ctx, RKNN_QUERY_OUTPUT_ATTR, &attr, sizeof(attr)) == 0 &&
                   attr.type == RKNN_TENSOR_INT8 && attr.fmt == RKNN_TENSOR_NCHW &&
+                  attr.n_dims == 4 && attr.dims[0] == 1 && attr.scale > 0 &&
                   attr.dims[1] == channels[i % 3] && attr.dims[2] == (80u >> (i / 3)) &&
                   attr.dims[3] == attr.dims[2], "Detection head layout");
         }
-        app.input_attrs = &input;
-        app.output_attrs = outputs;
-        app.model_width = app.model_height = side;
-        app.model_channel = 3;
-        app.is_quant = true;
         // RGA 直接写入 RKNN 输入，左右灰边只初始化一次。
         input.type = RKNN_TENSOR_UINT8;
         input.pass_through = 0;
@@ -120,26 +116,24 @@ struct Detector {
 
     std::vector<Detection> detect()
     {
-        rknn_output tensors[9]{};
-        for (unsigned i = 0; i < 9; ++i)
+        rknn_output tensors[yolo::outputCount]{};
+        for (unsigned i = 0; i < yolo::outputCount; ++i)
             tensors[i].index = i;
-        const auto ctx = app.rknn_ctx;
         const auto running = Clock::now();
-        check(rknn_run(ctx, nullptr) == 0 && rknn_outputs_get(ctx, 9, tensors, nullptr) == 0, "Run RKNN");
+        check(rknn_run(ctx, nullptr) == 0 && rknn_outputs_get(ctx, yolo::outputCount, tensors, nullptr) == 0, "Run RKNN");
         const auto decoding = Clock::now();
         inference.add(profileMs(running, decoding));
         // 去除补边并还原到竖屏坐标。
-        letterbox_t box{padding, 0, 1.f / 3};
-        object_detect_result_list result{};
-        int rc = post_process(&app, tensors, &box, BOX_THRESH, NMS_THRESH, &result);
-        check(rknn_outputs_release(ctx, 9, tensors) == 0 && rc == 0, "Postprocess");
+        yolo::Results result;
+        yolo::decode(outputs, tensors, padding, result);
+        check(rknn_outputs_release(ctx, yolo::outputCount, tensors) == 0, "Release RKNN outputs");
         std::vector<Detection> boxes;
+        boxes.reserve(result.count);
         for (int i = 0; i < result.count; ++i) {
-            const auto& obj = result.results[i];
-            const auto& b = obj.box;
+            const auto& b = result.boxes[i];
             Detection item{std::clamp(b.left, 0, 1079), std::clamp(b.top, 0, 1919),
                            std::clamp(b.right, 0, 1079), std::clamp(b.bottom, 0, 1919),
-                           obj.prop, coco_cls_to_name(obj.cls_id)};
+                           b.score, labels[b.classId]};
             if (item.left < item.right && item.top < item.bottom)
                 boxes.push_back(std::move(item));
         }
@@ -160,7 +154,7 @@ void YoloDetector::start()
 {
     thread_ = std::thread([this] {
         try {
-            run(false);
+            run();
         } catch (...) {
             std::lock_guard<std::mutex> lock(mutex_);
             error_ = std::current_exception();
@@ -187,31 +181,24 @@ void YoloDetector::finish()
         std::rethrow_exception(error_);
 }
 
-int YoloDetector::benchmark()
-{
-    return run(true);
-}
-
-int YoloDetector::run(bool benchmark)
+void YoloDetector::run()
 {
     CaptureConfig config;
     config.device = "/dev/video1";
     config.width = side;
     config.height = height;
-    if (!benchmark)
-        config.bufferCount = 6;
+    config.bufferCount = 6;
     V4L2Capture camera(config);
     Detector detector;
     detector.start();
     detector.sources.resize(camera.bufferCount());
-    unsigned previous = 0, gaps = 0, samples = 0;
+    unsigned samples = 0;
     double prepareMs = 0, detectMs = 0;
     unsigned hits = 0;
     DetectionTracker tracker;
     const auto started = Clock::now();
-    unsigned captured = 0;
-    // 实时推理只取最新帧，独立基准仍同步执行。
-    PreviewWorker worker(camera, !benchmark, [&](const PreviewFrame& next) {
+    CaptureStats capture;
+    PreviewWorker worker(camera, true, [&](const PreviewFrame& next) {
         const auto& frame = next.frame;
         const auto begin = Clock::now();
         detector.prepare(frame, camera.format());
@@ -222,28 +209,14 @@ int YoloDetector::run(bool benchmark)
         prepareMs += std::chrono::duration<double, std::milli>(ready - begin).count();
         detectMs += std::chrono::duration<double, std::milli>(Clock::now() - ready).count();
         ++samples;
-        if (!boxes.empty()) {
-            ++hits;
-            if (benchmark || hits == 1 || hits % 30 == 0) {
-                const auto& b = boxes.front();
-                std::printf("sequence=%u top=%s score=%.3f box=%d,%d,%d,%d\n", frame.sequence,
-                            b.name.c_str(), b.score, b.left, b.top, b.right, b.bottom);
-            }
-        }
-        if (!benchmark) {
-            auto tracked = tracker.update(boxes);
-            if (!tracked.empty() && (samples == 1 || samples % 30 == 0)) {
-                const auto& b = tracked.front();
-                std::printf("track=%u label=%s box=%d,%d,%d,%d\n", b.trackId, b.name.c_str(),
-                            b.left, b.top, b.right, b.bottom);
-            }
-            std::lock_guard<std::mutex> lock(mutex_);
-            latest_ = {samples, std::move(tracked), Clock::now()};
-        }
+        if (!boxes.empty()) ++hits;
+        auto tracked = tracker.update(boxes);
+        std::lock_guard<std::mutex> lock(mutex_);
+        latest_ = {samples, std::move(tracked), Clock::now()};
     });
 
     camera.start();
-    for (unsigned i = 1; !stop_ && (!benchmark || i <= 270); ++i) {
+    while (!stop_) {
         CameraFrame frame{};
         DequeueResult status;
         do {
@@ -253,18 +226,10 @@ int YoloDetector::run(bool benchmark)
             break;
         check(status == DequeueResult::FrameReady && !(frame.flags & V4L2_BUF_FLAG_ERROR),
               "Selfpath capture");
-        if (i > 1 && frame.sequence != previous + 1)
-            gaps += frame.sequence - previous - 1;
-        previous = frame.sequence;
-        ++captured;
+        capture.observe(frame);
         worker.recycle();
-        if (benchmark && (i <= 30 || i % 3)) {
-            camera.requeue(frame.index);
-            continue;
-        }
-        worker.submit(frame, captured, Clock::now());
+        worker.submit(frame, capture.count, Clock::now());
     }
-    const auto captureSeconds = std::chrono::duration<double>(Clock::now() - started).count();
     const auto skipped = worker.finish();
     const auto seconds = std::chrono::duration<double>(Clock::now() - started).count();
     detector.releaseSources(true);
@@ -274,14 +239,11 @@ int YoloDetector::run(bool benchmark)
     detector.rga.print("ai_rga_sync");
     detector.inference.print("ai_rknn_outputs");
     detector.post.print("ai_postprocess");
-    std::printf("yolo samples=%u hits=%u gaps=%u fps=%.2f prepare_ms=%.3f detect_ms=%.3f\n",
-                samples, hits, gaps, seconds ? samples / seconds : 0,
+    std::printf("yolo samples=%u hits=%u gaps=%llu fps=%.2f prepare_ms=%.3f detect_ms=%.3f\n",
+                samples, hits, static_cast<unsigned long long>(capture.gaps), seconds ? samples / seconds : 0,
                 samples ? prepareMs / samples : 0, samples ? detectMs / samples : 0);
-    if (!benchmark) {
-        std::printf("selfpath captured=%u skipped=%u gaps=%u capture_fps=%.2f\n",
-                    captured, skipped, gaps, captureSeconds ? captured / captureSeconds : 0);
-        std::printf("tracking raw_class_changes=%u displayed_class_changes=%u\n",
-                    tracker.rawChanges(), tracker.labelChanges());
-    }
-    return gaps ? 1 : 0;
+    std::printf("selfpath captured=%u skipped=%u gaps=%llu capture_fps=%.2f\n",
+                capture.count, skipped, static_cast<unsigned long long>(capture.gaps), capture.fps());
+    std::printf("tracking raw_class_changes=%u displayed_class_changes=%u\n",
+                tracker.rawChanges(), tracker.labelChanges());
 }
