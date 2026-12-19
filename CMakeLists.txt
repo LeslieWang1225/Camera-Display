@@ -28,6 +28,12 @@ if(COURSE_BUILD_DISPLAY_ONCE)
     if(NOT CAMERA_DRM_HEADERS)
         message(FATAL_ERROR "libdrm headers were not found in the selected SDK")
     endif()
+    # 离屏绘框对照，按需构建。
+    add_executable(osd_rect_bench EXCLUDE_FROM_ALL tools/osd_rect_bench.cpp)
+    target_include_directories(osd_rect_bench PRIVATE src "${CAMERA_DRM_HEADERS}")
+    target_compile_features(osd_rect_bench PRIVATE cxx_std_17)
+    target_link_libraries(osd_rect_bench PRIVATE drm rga cairo)
+
     find_package(Threads REQUIRED)
     add_library(course_preview STATIC src/display_preview.cpp)
     target_include_directories(course_preview PUBLIC inc PRIVATE "${CAMERA_DRM_HEADERS}")
