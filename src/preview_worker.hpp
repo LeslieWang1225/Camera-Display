@@ -53,9 +53,10 @@ public:
                 std::rethrow_exception(failure_);
             // 单槽队列仅替换尚未被显示线程取走的帧。
             if (pending_) {
+                const auto stage = stage_.load(std::memory_order_relaxed);
                 camera_.requeue(pending_->frame.index);
                 ++skipped_;
-                ++dropsDuring_[stage_.load(std::memory_order_relaxed)];
+                ++dropsDuring_[stage];
             }
             pending_ = PreviewFrame{frame, captured, skipped_, dequeued};
         }
@@ -72,9 +73,9 @@ public:
         returned_.push_back(index);
     }
 
-    enum Stage { Idle, Osd, Rga, Flip };
+    enum Stage { Idle, Osd, Rga, Flip, Commit, Wait, StageCount };
     void stage(Stage value) { stage_.store(value, std::memory_order_relaxed); }
-    const std::array<uint32_t, 4>& dropsDuring() const { return dropsDuring_; }
+    const std::array<uint32_t, StageCount>& dropsDuring() const { return dropsDuring_; }
 
     void recycle()
     {
@@ -136,7 +137,7 @@ private:
     std::vector<uint32_t> returned_;
     std::exception_ptr failure_;
     std::atomic<Stage> stage_{Idle};
-    std::array<uint32_t, 4> dropsDuring_{};
+    std::array<uint32_t, StageCount> dropsDuring_{};
     uint32_t skipped_ = 0;
     bool stopping_ = false;
     std::thread thread_;

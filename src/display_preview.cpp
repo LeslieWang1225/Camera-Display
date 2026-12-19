@@ -1,5 +1,6 @@
 #include "display_preview.hpp"
 #include "preview_osd.hpp"
+#include "osd_worker.hpp"
 #include "pipeline_profile.hpp"
 #include "preview_worker.hpp"
 
@@ -221,7 +222,8 @@ public:
         std::printf("XR24 framebuffer=%u primary scanout\n", fb);
     }
 
-    void flipOverlay(uint32_t fb, uint32_t osd, PipelineProfile& commit, PipelineProfile& wait)
+    void flipOverlay(uint32_t fb, uint32_t osd, PipelineProfile& commit, PipelineProfile& wait,
+                     PreviewWorker& worker)
     {
         // 首帧已设定图层位置和大小，后续只更新 FB_ID。
         std::unique_ptr<drmModeAtomicReq, decltype(&drmModeAtomicFree)> request(
@@ -231,12 +233,15 @@ public:
         if (osd)
             check(drmModeAtomicAddProperty(request.get(), osdPlane_, primary_[0].id, osd) >= 0, "Set OSD FB_ID");
         flipDone_ = false;
+        worker.stage(PreviewWorker::Commit);
         const auto submitted = ProfileClock::now();
         check(drmModeAtomicCommit(card_.value, request.get(),
-              DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK, &flipDone_) == 0, "Submit overlay flip");
+              DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK, this) == 0, "Submit overlay flip");
         const auto committed = ProfileClock::now();
+        worker.stage(PreviewWorker::Wait);
         commit.add(profileMs(submitted, committed));
-        waitFlip(flipDone_);
+        waitFlip();
+        worker.stage(PreviewWorker::Flip);
         wait.add(profileMs(committed, ProfileClock::now()));
     }
 
@@ -244,10 +249,12 @@ public:
     {
         // RGB 在主平面上使用 legacy page flip。
         flipDone_ = false;
-        check(drmModePageFlip(card_.value, crtc_, fb, DRM_MODE_PAGE_FLIP_EVENT, &flipDone_) == 0,
+        check(drmModePageFlip(card_.value, crtc_, fb, DRM_MODE_PAGE_FLIP_EVENT, this) == 0,
               "Submit RGB page flip");
-        waitFlip(flipDone_);
+        waitFlip();
     }
+
+    uint32_t flipSequence() const { return flipSequence_; }
 
     void waitVBlank() const
     {
@@ -279,17 +286,19 @@ public:
     }
 
 private:
-    void waitFlip(bool& done) const
+    void waitFlip()
     {
         // 读取 DRM 事件后，由 libdrm 回调确认翻页完成。
         drmEventContext event{};
         event.version = 2;
-        event.page_flip_handler = [](int, unsigned, unsigned, unsigned, void* data) {
-            *static_cast<bool*>(data) = true;
+        event.page_flip_handler = [](int, unsigned sequence, unsigned, unsigned, void* data) {
+            auto& display = *static_cast<DsiOutput*>(data);
+            display.flipSequence_ = sequence;
+            display.flipDone_ = true;
         };
         using Clock = std::chrono::steady_clock;
         const auto deadline = Clock::now() + std::chrono::seconds(2);
-        while (!done) {
+        while (!flipDone_) {
             const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                 deadline - Clock::now()).count();
             if (remaining <= 0)
@@ -420,6 +429,7 @@ private:
     uint64_t oldColor_ = 0;
     bool modeChanged_ = false, activePlane_ = false;
     bool flipDone_ = false;
+    uint32_t flipSequence_ = 0;
 };
 
 struct RgaHandle {
@@ -601,6 +611,11 @@ void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopReq
     V4L2Capture camera(captureConfig(config));
     const bool boxes = config.yolo && !(std::getenv("COURSE_PROFILE") && std::getenv("COURSE_PROFILE_NO_BOXES"));
     PipelineProfile queue, osdProfile, rgaProfile, commit, flipWait, endToEnd, service;
+    PipelineProfile osdRedraw, osdReuse, redrawService, reuseService, resultToFlip;
+    const bool asyncOsd = boxes && !(queue.enabled && std::getenv("COURSE_PROFILE_SYNC_OSD"));
+    uint32_t previousFlip = 0, lastSkipped = 0, redrawDrops = 0, startupDrops = 0;
+    uint32_t missedRedraw = 0, missedReuse = 0, invalidIntervals = 0;
+    bool previousRedraw = false;
     PreviewOsd statusBar(direct ? "NV12" : (rga ? "RGA" : "CPU"), config.async, portrait, boxes);
     DsiOutput display(config.drmDevice, statusBar);
     uint32_t captured = 0, displayed = 0, flips = 0, errors = 0, timeouts = 0, previous = 0;
@@ -614,9 +629,12 @@ void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopReq
         std::vector<std::unique_ptr<FrameBuffer>> sources(camera.bufferCount());
         FrameBuffer targetA(display.fd());
         FrameBuffer targetB(display.fd());
-        FrameBuffer osdA(display.fd()), osdB(display.fd());
+        FrameBuffer osdA(display.fd()), osdB(display.fd()), osdC(display.fd());
+        FrameBuffer* layers[] = {&osdA, &osdB, &osdC};
+        std::array<Clock::time_point, 3> published{};
         if (config.osd) {
-            for (auto* buffer : {&osdA, &osdB}) {
+            for (int i = 0; i < (asyncOsd ? 3 : 2); ++i) {
+                auto* buffer = layers[i];
                 buffer->allocateLinear(statusBar.width, statusBar.height, DRM_FORMAT_ARGB8888);
                 buffer->pixels = buffer->mapPixels();
             }
@@ -666,22 +684,55 @@ void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopReq
         firstTimestamp = acquired.timestampUs;
         Detections results;
         const Detections emptyResults;
+        // 绘制时才读取最新推理结果，视频线程只传统计快照。
+        uint64_t boxCount = 0;
+        uint32_t redraws = 0;
+        auto drawOsd = [&](int slot, OsdWorker::Stats stats) {
+            const auto begin = Clock::now();
+#ifdef COURSE_WITH_YOLO
+            if (config.yolo)
+                detector.read(results);
+#endif
+            auto& layer = *layers[slot];
+            const auto& input = boxes ? results : emptyResults;
+            const bool updated = statusBar.update(layer.pixels, layer.pitch, stats.captured,
+                                                  stats.displayed, stats.skipped, input);
+            (updated ? osdRedraw : osdReuse).add(profileMs(begin, Clock::now()));
+            if (updated) {
+                published[slot] = input.published;
+                boxCount += input.boxes.size();
+                ++redraws;
+            }
+            return updated;
+        };
+        std::optional<OsdWorker> painter;
+        if (asyncOsd)
+            painter.emplace(drawOsd);
         PreviewWorker worker(camera, config.async, [&](const PreviewFrame& next) {
             const auto& frame = next.frame;
             const auto started = Clock::now();
             queue.add(profileMs(next.dequeued, started));
+            if (queue.enabled) {
+                // 两次取帧间的替换归到上一帧，含线程调度时间。
+                if (!displayed)
+                    startupDrops = next.skipped;
+                else if (previousRedraw)
+                    redrawDrops += next.skipped - lastSkipped;
+                lastSkipped = next.skipped;
+            }
             worker.stage(PreviewWorker::Osd);
             uint32_t fb = 0, osd = 0;
-            if (config.osd) {
-                auto& target = osdUpdates % 2 ? osdB : osdA;
-#ifdef COURSE_WITH_YOLO
-                if (config.yolo)
-                    detector.read(results);
-#endif
-                if (statusBar.update(target.pixels, target.pitch, next.captured, displayed, next.skipped, boxes ? results : emptyResults)) {
-                    osd = target.id;
-                    ++osdUpdates;
-                }
+            int slot = -1;
+            const OsdWorker::Stats stats{next.captured, displayed, next.skipped};
+            if (painter) {
+                painter->request(stats);
+                // 首次配置图层必须提供已预绘的 framebuffer。
+                if (!displayed)
+                    slot = 0;
+            } else if (config.osd) {
+                const int target = osdUpdates % 2;
+                if (drawOsd(target, stats))
+                    slot = target;
             }
             osdProfile.add(profileMs(started, Clock::now()));
             worker.stage(PreviewWorker::Rga);
@@ -708,6 +759,13 @@ void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopReq
                 fb = source->id;
             }
 
+            // 等 RGA 完成后再取就绪图层，未完成时沿用当前扫描图层。
+            if (painter && displayed)
+                slot = painter->take();
+            if (slot >= 0) {
+                osd = layers[slot]->id;
+                ++osdUpdates;
+            }
             // 状态条和视频在同一次原子提交中更新。
             worker.stage(PreviewWorker::Flip);
             const bool overlay = direct || portrait || config.osd;
@@ -720,7 +778,7 @@ void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopReq
             } else {
                 const auto submitted = Clock::now();
                 if (overlay)
-                    display.flipOverlay(fb, osd, commit, flipWait);
+                    display.flipOverlay(fb, osd, commit, flipWait, worker);
                 else
                     display.flipRgb(fb);
                 flipSamples.push_back(std::chrono::duration<double, std::milli>(
@@ -731,8 +789,31 @@ void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopReq
             }
             scanning = frame.index;
             const auto finished = Clock::now();
+            if (slot >= 0) {
+                if (published[slot] != Clock::time_point{})
+                    resultToFlip.add(profileMs(published[slot], finished));
+                if (painter && displayed)
+                    painter->flipped();
+            }
             endToEnd.add(profileMs(next.dequeued, finished));
-            service.add(profileMs(started, finished));
+            const auto serviceMs = profileMs(started, finished);
+            service.add(serviceMs);
+            if (service.enabled) {
+                previousRedraw = osd != 0;
+                // 首帧为 modeset，第二次翻页起才有相邻事件可比较。
+                if (displayed) {
+                    (osd ? redrawService : reuseService).add(serviceMs);
+                    const auto sequence = display.flipSequence();
+                    if (flips > 1) {
+                        const uint32_t delta = sequence - previousFlip;
+                        if (!delta || delta >= (1u << 31))
+                            ++invalidIntervals;
+                        else
+                            (osd ? missedRedraw : missedReuse) += delta - 1;
+                    }
+                    previousFlip = sequence;
+                }
+            }
             worker.stage(PreviewWorker::Idle);
             ++displayed;
         });
@@ -774,10 +855,21 @@ void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopReq
                 break;
         }
         skipped = worker.finish();
+        if (painter)
+            painter->finish();
         if (endToEnd.enabled) {
+            std::printf("profile osd async=%d draws=%u boxes_mean=%.2f\n",
+                        asyncOsd, redraws, redraws ? double(boxCount) / redraws : 0);
             const auto& drops = worker.dropsDuring();
             std::printf("profile drops_at_replace idle=%u osd=%u rga=%u flip=%u boxes=%d\n",
-                        drops[0], drops[1], drops[2], drops[3], boxes);
+                        drops[PreviewWorker::Idle], drops[PreviewWorker::Osd], drops[PreviewWorker::Rga],
+                        drops[PreviewWorker::Flip] + drops[PreviewWorker::Commit] + drops[PreviewWorker::Wait], boxes);
+            std::printf("profile flip_drops atomic=%u wait=%u other=%u\n",
+                        drops[PreviewWorker::Commit], drops[PreviewWorker::Wait], drops[PreviewWorker::Flip]);
+            std::printf("profile drops_by_previous_frame startup=%u redraw=%u reuse=%u\n",
+                        startupDrops, redrawDrops, skipped - startupDrops - redrawDrops);
+            std::printf("profile missed_vblanks redraw=%u reuse=%u invalid_intervals=%u\n",
+                        missedRedraw, missedReuse, invalidIntervals);
         }
 #ifdef COURSE_WITH_YOLO
         if (config.yolo)
@@ -793,6 +885,11 @@ void displayStream(const PreviewConfig& config, const std::atomic<bool>& stopReq
     camera.close();
     queue.print("main_queue");
     osdProfile.print("main_osd");
+    osdRedraw.print("main_osd_redraw");
+    osdReuse.print("main_osd_reuse");
+    resultToFlip.print("osd_result_to_flip");
+    redrawService.print("main_worker_redraw");
+    reuseService.print("main_worker_reuse");
     rgaProfile.print("main_rga_sync");
     commit.print("main_atomic_ioctl");
     flipWait.print("main_flip_event");
