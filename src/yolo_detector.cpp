@@ -1,6 +1,7 @@
 #include "yolo_detector.hpp"
 #include "detection_tracker.hpp"
 #include "pipeline_profile.hpp"
+#include "preview_worker.hpp"
 #include "v4l2_capture.hpp"
 #include "yolov8.h"
 #include <rga/im2d.hpp>
@@ -197,37 +198,25 @@ int YoloDetector::run(bool benchmark)
     config.device = "/dev/video1";
     config.width = side;
     config.height = height;
+    if (!benchmark)
+        config.bufferCount = 6;
     V4L2Capture camera(config);
     Detector detector;
     detector.start();
     detector.sources.resize(camera.bufferCount());
-    camera.start();
     unsigned previous = 0, gaps = 0, samples = 0;
     double prepareMs = 0, detectMs = 0;
     unsigned hits = 0;
     DetectionTracker tracker;
     const auto started = Clock::now();
-    // 独立验证保持原采样率，实时预览每两帧检测一次。
-    for (unsigned i = 1; !stop_ && (!benchmark || i <= 270); ++i) {
-        CameraFrame frame{};
-        DequeueResult status;
-        do {
-            status = camera.dequeue(frame, 1500);
-        } while (status == DequeueResult::Again && !stop_);
-        if (stop_)
-            break;
-        check(status == DequeueResult::FrameReady && !(frame.flags & V4L2_BUF_FLAG_ERROR),
-              "Selfpath capture");
-        if (i > 1 && frame.sequence != previous + 1)
-            gaps += frame.sequence - previous - 1;
-        previous = frame.sequence;
-        if (benchmark ? (i <= 30 || i % 3) : (i % 2)) {
-            camera.requeue(frame.index);
-            continue;
-        }
+    unsigned captured = 0;
+    // 实时推理只取最新帧，独立基准仍同步执行。
+    PreviewWorker worker(camera, !benchmark, [&](const PreviewFrame& next) {
+        const auto& frame = next.frame;
         const auto begin = Clock::now();
         detector.prepare(frame, camera.format());
-        camera.requeue(frame.index);
+        // 同步 RGA 已写入独立的 RKNN 输入，源帧可归还。
+        worker.release(frame.index);
         const auto ready = Clock::now();
         auto boxes = detector.detect();
         prepareMs += std::chrono::duration<double, std::milli>(ready - begin).count();
@@ -249,9 +238,34 @@ int YoloDetector::run(bool benchmark)
                             b.left, b.top, b.right, b.bottom);
             }
             std::lock_guard<std::mutex> lock(mutex_);
-            latest_ = {samples, std::move(tracked)};
+            latest_ = {samples, std::move(tracked), Clock::now()};
         }
+    });
+
+    camera.start();
+    for (unsigned i = 1; !stop_ && (!benchmark || i <= 270); ++i) {
+        CameraFrame frame{};
+        DequeueResult status;
+        do {
+            status = camera.dequeue(frame, 1500);
+        } while (status == DequeueResult::Again && !stop_);
+        if (stop_ && status != DequeueResult::FrameReady)
+            break;
+        check(status == DequeueResult::FrameReady && !(frame.flags & V4L2_BUF_FLAG_ERROR),
+              "Selfpath capture");
+        if (i > 1 && frame.sequence != previous + 1)
+            gaps += frame.sequence - previous - 1;
+        previous = frame.sequence;
+        ++captured;
+        worker.recycle();
+        if (benchmark && (i <= 30 || i % 3)) {
+            camera.requeue(frame.index);
+            continue;
+        }
+        worker.submit(frame, captured, Clock::now());
     }
+    const auto captureSeconds = std::chrono::duration<double>(Clock::now() - started).count();
+    const auto skipped = worker.finish();
     const auto seconds = std::chrono::duration<double>(Clock::now() - started).count();
     detector.releaseSources(true);
     camera.close();
@@ -263,8 +277,11 @@ int YoloDetector::run(bool benchmark)
     std::printf("yolo samples=%u hits=%u gaps=%u fps=%.2f prepare_ms=%.3f detect_ms=%.3f\n",
                 samples, hits, gaps, seconds ? samples / seconds : 0,
                 samples ? prepareMs / samples : 0, samples ? detectMs / samples : 0);
-    if (!benchmark)
+    if (!benchmark) {
+        std::printf("selfpath captured=%u skipped=%u gaps=%u capture_fps=%.2f\n",
+                    captured, skipped, gaps, captureSeconds ? captured / captureSeconds : 0);
         std::printf("tracking raw_class_changes=%u displayed_class_changes=%u\n",
                     tracker.rawChanges(), tracker.labelChanges());
+    }
     return gaps ? 1 : 0;
 }

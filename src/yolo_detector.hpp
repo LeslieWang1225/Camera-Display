@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <mutex>
 #include <string>
@@ -17,6 +18,7 @@ struct Detection {
 struct Detections {
     unsigned generation = 0;
     std::vector<Detection> boxes;
+    std::chrono::steady_clock::time_point published{};
 };
 
 // 只发布最新结果，不持有主路图像。
