@@ -1,5 +1,7 @@
 # 本地计划与调试
-/docs/
+/docs/*
+!/docs/IMX415_1080p60.md
+!/docs/PROJECT_CONTEXT.md
 /test/
 *.nv12
 
