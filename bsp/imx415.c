@@ -37,6 +37,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
@@ -129,10 +130,6 @@
 #define IMX415_FETCH_RHS1_M(VAL)	(((VAL) >> 8) & 0xFF)
 #define IMX415_FETCH_RHS1_L(VAL)	((VAL) & 0xFF)
 
-#define IMX415_FETCH_VTS_H(VAL)		(((VAL) >> 16) & 0x0F)
-#define IMX415_FETCH_VTS_M(VAL)		(((VAL) >> 8) & 0xFF)
-#define IMX415_FETCH_VTS_L(VAL)		((VAL) & 0xFF)
-
 #define IMX415_VTS_REG_L		0x3024
 #define IMX415_VTS_REG_M		0x3025
 #define IMX415_VTS_REG_H		0x3026
@@ -187,6 +184,7 @@ struct imx415_mode {
 	struct v4l2_fract max_fps;
 	u32 hts_def;
 	u32 vts_def;
+	u32 vblank_min;
 	u32 exp_def;
 	u32 mipi_freq_idx;
 	u32 bpp;
@@ -708,43 +706,43 @@ static __maybe_unused const struct regval imx415_linear_12bit_1932x1096_594M_reg
 
 /* 四通道合并读出，单通道 891 Mbps，行长 550，帧长 2250。 */
 static __maybe_unused const struct regval imx415_linear_12bit_1932x1096_891M_60fps_regs[] = {
-	{0x3020, 0x01},
-	{0x3021, 0x01},
-	{0x3022, 0x01},
-	{0x3024, 0xCA},
-	{0x3025, 0x08},
-	{0x3028, 0x26},
-	{0x3029, 0x02},
-	{0x302C, 0x00},
-	{0x302D, 0x00},
-	{0x3031, 0x00},
-	{0x3032, 0x01},
-	{0x3033, 0x05},
-	{0x3050, 0x08},
-	{0x3051, 0x00},
-	{0x3054, 0x19},
-	{0x3058, 0x3E},
-	{0x3060, 0x25},
-	{0x3064, 0x4A},
-	{0x30CF, 0x00},
-	{0x30D9, 0x02},
-	{0x30DA, 0x01},
-	{0x3118, 0xC0},
-	{0x3260, 0x01},
-	{0x3701, 0x00},
-	{0x400C, 0x00},
-	{0x4018, 0x7F},
-	{0x401A, 0x37},
-	{0x401C, 0x37},
-	{0x401E, 0xF7},
-	{0x401F, 0x00},
-	{0x4020, 0x3F},
-	{0x4022, 0x6F},
-	{0x4024, 0x3F},
-	{0x4026, 0x5F},
-	{0x4028, 0x2F},
-	{0x4074, 0x01},
-	{REG_NULL, 0x00},
+	{0x3020, 0x01},	/* HADD，水平二合一 */
+	{0x3021, 0x01},	/* VADD，垂直二合一 */
+	{0x3022, 0x01},	/* ADDMODE，水平和垂直合并读出 */
+	{0x3024, 0xCA},	/* VMAX 低字节，帧长 2250 行 */
+	{0x3025, 0x08},	/* VMAX 中字节 */
+	{0x3028, 0x26},	/* HMAX 低字节，行长 550 个时钟 */
+	{0x3029, 0x02},	/* HMAX 高字节 */
+	{0x302C, 0x00},	/* 沿用原厂线性模式设置 */
+	{0x302D, 0x00},	/* 沿用原厂单曝光设置 */
+	{0x3031, 0x00},	/* ADBIT，10 位模数转换 */
+	{0x3032, 0x01},	/* MDBIT，12 位 RAW 输出 */
+	{0x3033, 0x05},	/* SYS_MODE，每通道 891 Mbps */
+	{0x3050, 0x08},	/* SHR0 低字节，初始快门起点为第 8 行 */
+	{0x3051, 0x00},	/* SHR0 中字节 */
+	{0x3054, 0x19},	/* SHR1 低字节，保留原厂值 */
+	{0x3058, 0x3E},	/* SHR2 低字节，保留原厂值 */
+	{0x3060, 0x25},	/* RHS1 低字节，保留原厂值 */
+	{0x3064, 0x4A},	/* RHS2 低字节，保留原厂值 */
+	{0x30CF, 0x00},	/* 沿用原厂线性读出设置 */
+	{0x30D9, 0x02},	/* 合并读出配套设置 */
+	{0x30DA, 0x01},	/* 合并读出配套设置 */
+	{0x3118, 0xC0},	/* INCKSEL3 低字节，匹配 37.125 MHz 输入和 891 Mbps 链路 */
+	{0x3260, 0x01},	/* 原厂线性模式固定值 */
+	{0x3701, 0x00},	/* 配合 10 位模数转换 */
+	{0x400C, 0x00},	/* INCKSEL6，输入时钟配置 */
+	{0x4018, 0x7F},	/* TCLKPOST，时钟通道后置时间 */
+	{0x401A, 0x37},	/* TCLKPREPARE，时钟通道准备时间 */
+	{0x401C, 0x37},	/* TCLKTRAIL，时钟通道尾部时间 */
+	{0x401E, 0xF7},	/* TCLKZERO 低字节，时钟通道前导时间 */
+	{0x401F, 0x00},	/* TCLKZERO 高字节 */
+	{0x4020, 0x3F},	/* THSPREPARE，数据通道高速准备时间 */
+	{0x4022, 0x6F},	/* THSZERO，数据通道高速前导时间 */
+	{0x4024, 0x3F},	/* THSTRAIL，数据通道高速尾部时间 */
+	{0x4026, 0x5F},	/* THSEXIT，退出高速模式的等待时间 */
+	{0x4028, 0x2F},	/* TLPX，低功耗状态时序 */
+	{0x4074, 0x01},	/* INCKSEL7，输入时钟配置 */
+	{REG_NULL, 0x00},	/* 寄存器表结束标记 */
 };
 
 static __maybe_unused const struct regval imx415_hdr2_12bit_1932x1096_891M_regs[] = {
@@ -814,6 +812,7 @@ static const struct imx415_mode supported_modes[] = {
 		.exp_def = 0x08ca - 0x08,
 		.hts_def = 0x044c * IMX415_4LANES * 2,
 		.vts_def = 0x08ca,
+		.vblank_min = 0x08ca - 2192,
 		.global_reg_list = imx415_global_10bit_3864x2192_regs,
 		.reg_list = imx415_linear_10bit_3864x2192_891M_regs,
 		.hdr_mode = NO_HDR,
@@ -836,6 +835,7 @@ static const struct imx415_mode supported_modes[] = {
 		 * make vts double to workaround.
 		 */
 		.vts_def = 0x08fc * 2,
+		.vblank_min = 0x08fc * 2 - 2192,
 		.global_reg_list = imx415_global_10bit_3864x2192_regs,
 		.reg_list = imx415_hdr2_10bit_3864x2192_1485M_regs,
 		.hdr_mode = HDR_X2,
@@ -861,6 +861,7 @@ static const struct imx415_mode supported_modes[] = {
 		 * make vts double to workaround.
 		 */
 		.vts_def = 0x06BD * 4,
+		.vblank_min = 0x06BD * 4 - 2192,
 		.global_reg_list = imx415_global_10bit_3864x2192_regs,
 		.reg_list = imx415_hdr3_10bit_3864x2192_1485M_regs,
 		.hdr_mode = HDR_X3,
@@ -886,6 +887,7 @@ static const struct imx415_mode supported_modes[] = {
 		 * make vts double to workaround.
 		 */
 		.vts_def = 0x07ea * 4,
+		.vblank_min = 0x07ea * 4 - 2192,
 		.global_reg_list = imx415_global_10bit_3864x2192_regs,
 		.reg_list = imx415_hdr3_10bit_3864x2192_1782M_regs,
 		.hdr_mode = HDR_X3,
@@ -908,6 +910,7 @@ static const struct imx415_mode supported_modes[] = {
 		.exp_def = 0x08ca - 0x08,
 		.hts_def = 0x044c * IMX415_4LANES * 2,
 		.vts_def = 0x08ca,
+		.vblank_min = 0x08ca - 2192,
 		.global_reg_list = imx415_global_12bit_3864x2192_regs,
 		.reg_list = imx415_linear_12bit_3864x2192_891M_regs,
 		.hdr_mode = NO_HDR,
@@ -930,6 +933,7 @@ static const struct imx415_mode supported_modes[] = {
 		 * make vts double(that is FSC) to workaround.
 		 */
 		.vts_def = 0x08CA * 2,
+		.vblank_min = 0x08CA * 2 - 2192,
 		.global_reg_list = imx415_global_12bit_3864x2192_regs,
 		.reg_list = imx415_hdr2_12bit_3864x2192_1782M_regs,
 		.hdr_mode = HDR_X2,
@@ -955,6 +959,7 @@ static const struct imx415_mode supported_modes[] = {
 		 * make vts double(that is FSC) to workaround.
 		 */
 		.vts_def = 0x0696 * 4,
+		.vblank_min = 0x0696 * 4 - 2192,
 		.global_reg_list = imx415_global_12bit_3864x2192_regs,
 		.reg_list = imx415_hdr3_12bit_3864x2192_1782M_regs,
 		.hdr_mode = HDR_X3,
@@ -976,6 +981,7 @@ static const struct imx415_mode supported_modes[] = {
 		.exp_def = 0x05dc - 0x08,
 		.hts_def = 0x030e * 3,
 		.vts_def = 0x0c5d,
+		.vblank_min = 0x0c5d - 1097,
 		.global_reg_list = imx415_global_12bit_3864x2192_regs,
 		.reg_list = imx415_linear_12bit_1932x1096_594M_regs,
 		.hdr_mode = NO_HDR,
@@ -998,6 +1004,7 @@ static const struct imx415_mode supported_modes[] = {
 		 * make vts double(that is FSC) to workaround.
 		 */
 		.vts_def = 0x08FC * 2,
+		.vblank_min = 0x08FC * 2 - 1097,
 		.global_reg_list = imx415_global_12bit_3864x2192_regs,
 		.reg_list = imx415_hdr2_12bit_1932x1096_891M_regs,
 		.hdr_mode = HDR_X2,
@@ -1009,6 +1016,7 @@ static const struct imx415_mode supported_modes[] = {
 		.vc[PAD3] = V4L2_MBUS_CSI2_CHANNEL_1,//M->csi wr2
 	},
 	{
+		/* 1080P60，四通道合并读出 */
 		.bus_fmt = MEDIA_BUS_FMT_SGBRG12_1X12,
 		.width = 1944,
 		.height = 1097,
@@ -1019,10 +1027,11 @@ static const struct imx415_mode supported_modes[] = {
 		.exp_def = 0x08ca - 0x08,
 		.hts_def = 0x0226 * 4,
 		.vts_def = 0x08ca,
+		.vblank_min = 2250 - 1097,
 		.global_reg_list = imx415_global_12bit_3864x2192_regs,
 		.reg_list = imx415_linear_12bit_1932x1096_891M_60fps_regs,
 		.hdr_mode = NO_HDR,
-		.mipi_freq_idx = 4,
+		.mipi_freq_idx = 1,
 		.bpp = 12,
 		.vc[PAD0] = V4L2_MBUS_CSI2_CHANNEL_0,
 	},
@@ -1033,7 +1042,6 @@ static const s64 link_freq_items[] = {
 	MIPI_FREQ_446M,
 	MIPI_FREQ_743M,
 	MIPI_FREQ_891M,
-	445500000, /* 891 Mbps 的精确半频 */
 };
 
 /* Write registers up to 4 at a time */
@@ -1113,9 +1121,11 @@ static int imx415_read_reg(struct i2c_client *client, u16 reg, unsigned int len,
 	return 0;
 }
 
-static bool imx415_is_binning_60fps(const struct imx415_mode *mode)
+static bool imx415_same_format(const struct imx415_mode *a,
+			       const struct imx415_mode *b)
 {
-	return mode->reg_list == imx415_linear_12bit_1932x1096_891M_60fps_regs;
+	return a->bus_fmt == b->bus_fmt && a->width == b->width &&
+	       a->height == b->height && a->hdr_mode == b->hdr_mode;
 }
 
 static int imx415_get_reso_dist(const struct imx415_mode *mode,
@@ -1137,19 +1147,22 @@ imx415_find_best_fit(struct imx415 *imx415, struct v4l2_subdev_format *fmt)
 	for (i = 0; i < imx415->cfg_num; i++) {
 		dist = imx415_get_reso_dist(&supported_modes[i], framefmt);
 		if ((cur_best_fit_dist == -1 || dist < cur_best_fit_dist) &&
-			supported_modes[i].bus_fmt == framefmt->code) {
+		    supported_modes[i].bus_fmt == framefmt->code &&
+		    supported_modes[i].hdr_mode == imx415->cur_mode->hdr_mode) {
 			cur_best_fit_dist = dist;
 			cur_best_fit = i;
 		}
 	}
+
+	if (cur_best_fit_dist < 0)
+		return imx415->cur_mode;
+
+	/* 同规格重复协商时保留已选帧率 */
+	if (imx415_same_format(imx415->cur_mode, &supported_modes[cur_best_fit]))
+		return imx415->cur_mode;
+
 	dev_info(&imx415->client->dev, "%s: cur_best_fit(%d)",
 		 __func__, cur_best_fit);
-
-	/* 重设相同格式时保留已选的线性帧率。 */
-	if (imx415_is_binning_60fps(imx415->cur_mode) &&
-	    imx415->cur_mode->bus_fmt == framefmt->code &&
-	    supported_modes[cur_best_fit].width == imx415->cur_mode->width)
-		return imx415->cur_mode;
 
 	return &supported_modes[cur_best_fit];
 }
@@ -1169,31 +1182,49 @@ static void imx415_change_mode(struct imx415 *imx415, const struct imx415_mode *
 		mode->width, mode->height, mode->hdr_mode);
 }
 
-static void imx415_apply_mode(struct imx415 *imx415,
-			      const struct imx415_mode *mode)
+static int imx415_apply_mode(struct imx415 *imx415,
+			     const struct imx415_mode *mode)
 {
-	s64 h_blank, vblank_def, vblank_min;
-	u64 pixel_rate = 0;
+	s64 h_blank, vblank_def;
+	u64 pixel_rate;
+	int ret;
 
+	lockdep_assert_held(&imx415->mutex);
 	imx415_change_mode(imx415, mode);
+
+	/* 更新水平消隐 */
 	h_blank = mode->hts_def - mode->width;
-	__v4l2_ctrl_modify_range(imx415->hblank, h_blank,
-				 h_blank, 1, h_blank);
+	ret = __v4l2_ctrl_modify_range(imx415->hblank, h_blank, h_blank, 1, h_blank);
+	if (ret)
+		return ret;
+
+	/* 更新垂直消隐 */
 	vblank_def = mode->vts_def - mode->height;
-	/* 高帧率模式不允许通过消隐超过 60 FPS。 */
-	vblank_min = imx415_is_binning_60fps(mode) ? vblank_def : 46;
-	__v4l2_ctrl_modify_range(imx415->vblank, vblank_min,
-				 IMX415_VTS_MAX - mode->height,
-				 1, vblank_def);
-	if (mode->hdr_mode == NO_HDR)
-		__v4l2_ctrl_modify_range(imx415->exposure, IMX415_EXPOSURE_MIN,
-					 mode->vts_def - 8, IMX415_EXPOSURE_STEP,
-					 mode->exp_def);
-	__v4l2_ctrl_s_ctrl(imx415->vblank, vblank_def);
-	__v4l2_ctrl_s_ctrl(imx415->link_freq, mode->mipi_freq_idx);
+	ret = __v4l2_ctrl_modify_range(imx415->vblank, mode->vblank_min,
+				       IMX415_VTS_MAX - mode->height, 1, vblank_def);
+	if (ret)
+		return ret;
+
+	/* 更新线性模式曝光范围 */
+	if (mode->hdr_mode == NO_HDR) {
+		ret = __v4l2_ctrl_modify_range(imx415->exposure,
+					       IMX415_EXPOSURE_MIN, mode->vts_def - 8,
+					       IMX415_EXPOSURE_STEP, mode->exp_def);
+		if (ret)
+			return ret;
+	}
+
+	ret = __v4l2_ctrl_s_ctrl(imx415->vblank, vblank_def);
+	if (ret)
+		return ret;
+
+	/* 更新链路频率和像素速率 */
+	ret = __v4l2_ctrl_s_ctrl(imx415->link_freq, mode->mipi_freq_idx);
+	if (ret)
+		return ret;
+
 	pixel_rate = (u32)link_freq_items[mode->mipi_freq_idx] / mode->bpp * 2 * IMX415_4LANES;
-	__v4l2_ctrl_s_ctrl_int64(imx415->pixel_rate,
-				 pixel_rate);
+	return __v4l2_ctrl_s_ctrl_int64(imx415->pixel_rate, pixel_rate);
 }
 
 static int imx415_set_fmt(struct v4l2_subdev *sd,
@@ -1202,6 +1233,7 @@ static int imx415_set_fmt(struct v4l2_subdev *sd,
 {
 	struct imx415 *imx415 = to_imx415(sd);
 	const struct imx415_mode *mode;
+	int ret = 0;
 
 	mutex_lock(&imx415->mutex);
 
@@ -1214,24 +1246,26 @@ static int imx415_set_fmt(struct v4l2_subdev *sd,
 #ifdef CONFIG_VIDEO_V4L2_SUBDEV_API
 		*v4l2_subdev_get_try_format(sd, cfg, fmt->pad) = fmt->format;
 #else
-		mutex_unlock(&imx415->mutex);
-		return -ENOTTY;
+		ret = -ENOTTY;
+		goto out;
 #endif
 	} else {
+		/* 出流期间禁止切换模式 */
 		if (imx415->streaming) {
-			int ret = imx415->cur_mode == mode ? 0 : -EBUSY;
-
-			mutex_unlock(&imx415->mutex);
-			return ret;
+			ret = imx415->cur_mode == mode ? 0 : -EBUSY;
+			goto out;
 		}
-		imx415_apply_mode(imx415, mode);
+
+		ret = imx415_apply_mode(imx415, mode);
+		if (ret)
+			goto out;
 	}
-	dev_info(&imx415->client->dev, "%s: mode->mipi_freq_idx(%d)",
+	dev_info(&imx415->client->dev, "%s: mode->mipi_freq_idx(%d)\n",
 		 __func__, mode->mipi_freq_idx);
 
+out:
 	mutex_unlock(&imx415->mutex);
-
-	return 0;
+	return ret;
 }
 
 static int imx415_get_fmt(struct v4l2_subdev *sd,
@@ -1302,17 +1336,14 @@ static int imx415_g_frame_interval(struct v4l2_subdev *sd,
 				   struct v4l2_subdev_frame_interval *fi)
 {
 	struct imx415 *imx415 = to_imx415(sd);
-	const struct imx415_mode *mode;
 
+	if (fi->pad)
+		return -EINVAL;
+
+	/* RKAIQ 按标称帧间隔识别模式，动态帧长由 VBLANK 表示 */
 	mutex_lock(&imx415->mutex);
-	mode = imx415->cur_mode;
-	fi->interval = mode->max_fps;
-	if (imx415_is_binning_60fps(mode)) {
-		fi->interval.numerator = mode->height + imx415->vblank->val;
-		fi->interval.denominator = mode->vts_def * 60;
-	}
+	fi->interval = imx415->cur_mode->max_fps;
 	mutex_unlock(&imx415->mutex);
-
 	return 0;
 }
 
@@ -1320,7 +1351,9 @@ static int imx415_s_frame_interval(struct v4l2_subdev *sd,
 				   struct v4l2_subdev_frame_interval *fi)
 {
 	struct imx415 *imx415 = to_imx415(sd);
-	const struct imx415_mode *cur, *mode;
+	const struct imx415_mode *best = NULL;
+	u64 best_dist = 0;
+	u32 best_rem = 0;
 	unsigned int i;
 	int ret = -EINVAL;
 
@@ -1328,26 +1361,39 @@ static int imx415_s_frame_interval(struct v4l2_subdev *sd,
 		return -EINVAL;
 
 	mutex_lock(&imx415->mutex);
-	cur = imx415->cur_mode;
-	if (cur->hdr_mode != NO_HDR || cur->width != 1944)
-		goto out;
 	if (imx415->streaming) {
 		ret = -EBUSY;
 		goto out;
 	}
 
 	for (i = 0; i < imx415->cfg_num; i++) {
-		mode = &supported_modes[i];
-		if (mode->bus_fmt != cur->bus_fmt || mode->width != cur->width ||
-		    mode->height != cur->height || mode->hdr_mode != cur->hdr_mode)
+		const struct imx415_mode *mode = &supported_modes[i];
+		const struct v4l2_fract *interval = &mode->max_fps;
+		u64 a, b, dist;
+		u32 rem;
+
+		if (!imx415_same_format(mode, imx415->cur_mode))
 			continue;
-		if ((u64)fi->interval.numerator * mode->max_fps.denominator !=
-		    (u64)fi->interval.denominator * mode->max_fps.numerator)
-			continue;
-		imx415_apply_mode(imx415, mode);
-		fi->interval = mode->max_fps;
-		ret = 0;
-		break;
+
+		/* 约去公共分母，先比较商，再比较余数，避免三项连乘溢出 */
+		a = (u64)fi->interval.numerator * interval->denominator;
+		b = (u64)fi->interval.denominator * interval->numerator;
+		dist = div_u64_rem(a > b ? a - b : b - a,
+				   interval->denominator, &rem);
+		if (!best || dist < best_dist ||
+		    (dist == best_dist &&
+		     (u64)rem * best->max_fps.denominator <
+		     (u64)best_rem * interval->denominator)) {
+			best = mode;
+			best_dist = dist;
+			best_rem = rem;
+		}
+	}
+
+	if (best) {
+		ret = imx415_apply_mode(imx415, best);
+		if (!ret)
+			fi->interval = best->max_fps;
 	}
 out:
 	mutex_unlock(&imx415->mutex);
@@ -1384,6 +1430,15 @@ static void imx415_get_module_inf(struct imx415 *imx415,
 	strlcpy(inf->base.lens, imx415->len_name, sizeof(inf->base.lens));
 }
 
+static int imx415_end_hold(struct i2c_client *client, int err)
+{
+	int ret;
+
+	ret = imx415_write_reg(client, IMX415_GROUP_HOLD_REG,
+			       IMX415_REG_VALUE_08BIT, IMX415_GROUP_HOLD_END);
+	return err ? err : ret;
+}
+
 static int imx415_set_hdrae_3frame(struct imx415 *imx415,
 				   struct preisp_hdrae_exp_s *ae)
 {
@@ -1418,6 +1473,8 @@ static int imx415_set_hdrae_3frame(struct imx415 *imx415,
 
 	ret = imx415_write_reg(client, IMX415_GROUP_HOLD_REG,
 		IMX415_REG_VALUE_08BIT, IMX415_GROUP_HOLD_START);
+	if (ret)
+		return imx415_end_hold(client, ret);
 	/* gain effect n+1 */
 	ret |= imx415_write_reg(client, IMX415_LF_GAIN_REG_H,
 		IMX415_REG_VALUE_08BIT, IMX415_FETCH_GAIN_H(l_a_gain));
@@ -1496,7 +1553,7 @@ static int imx415_set_hdrae_3frame(struct imx415 *imx415,
 		dev_err(&client->dev,
 			"The total exposure limit makes rhs1 max is %d,but old rhs1 limit makes rhs1 min is %d\n",
 			rhs1_max, rhs1_change_limit);
-		return -EINVAL;
+		return imx415_end_hold(client, ret ? ret : -EINVAL);
 	}
 	if (rhs1 < rhs1_change_limit)
 		rhs1 = rhs1_change_limit;
@@ -1536,7 +1593,7 @@ static int imx415_set_hdrae_3frame(struct imx415 *imx415,
 		dev_err(&client->dev,
 			"The total exposure limit makes rhs2 max is %d,but old rhs1 limit makes rhs2 min is %d\n",
 			shr0 - 13, rhs2_change_limit);
-		return -EINVAL;
+		return imx415_end_hold(client, ret ? ret : -EINVAL);
 	}
 	if (rhs2 < rhs2_change_limit)
 		rhs2 = rhs2_change_limit;
@@ -1635,9 +1692,7 @@ static int imx415_set_hdrae_3frame(struct imx415 *imx415,
 		IMX415_REG_VALUE_08BIT,
 		IMX415_FETCH_EXP_H(shr0));
 
-	ret |= imx415_write_reg(client, IMX415_GROUP_HOLD_REG,
-		IMX415_REG_VALUE_08BIT, IMX415_GROUP_HOLD_END);
-	return ret;
+	return imx415_end_hold(client, ret);
 }
 
 static int imx415_set_hdrae(struct imx415 *imx415,
@@ -1675,6 +1730,8 @@ static int imx415_set_hdrae(struct imx415 *imx415,
 
 	ret = imx415_write_reg(client, IMX415_GROUP_HOLD_REG,
 		IMX415_REG_VALUE_08BIT, IMX415_GROUP_HOLD_START);
+	if (ret)
+		return imx415_end_hold(client, ret);
 	/* gain effect n+1 */
 	ret |= imx415_write_reg(client, IMX415_LF_GAIN_REG_H,
 		IMX415_REG_VALUE_08BIT, IMX415_FETCH_GAIN_H(l_a_gain));
@@ -1727,7 +1784,7 @@ static int imx415_set_hdrae(struct imx415 *imx415,
 		dev_err(&client->dev,
 			"The total exposure limit makes rhs1 max is %d,but old rhs1 limit makes rhs1 min is %d\n",
 			rhs1_max, rhs1_min);
-		return -EINVAL;
+		return imx415_end_hold(client, ret ? ret : -EINVAL);
 	}
 	rhs1 = clamp(rhs1, rhs1_min, rhs1_max);
 	dev_dbg(&client->dev,
@@ -1794,9 +1851,18 @@ static int imx415_set_hdrae(struct imx415 *imx415,
 		IMX415_REG_VALUE_08BIT,
 		IMX415_FETCH_EXP_H(shr0));
 
-	ret |= imx415_write_reg(client, IMX415_GROUP_HOLD_REG,
-		IMX415_REG_VALUE_08BIT, IMX415_GROUP_HOLD_END);
-	return ret;
+	return imx415_end_hold(client, ret);
+}
+
+static int imx415_apply_hdrae(struct imx415 *imx415,
+			      struct preisp_hdrae_exp_s *ae)
+{
+	lockdep_assert_held(&imx415->mutex);
+	if (imx415->cur_mode->hdr_mode == HDR_X2)
+		return imx415_set_hdrae(imx415, ae);
+	if (imx415->cur_mode->hdr_mode == HDR_X3)
+		return imx415_set_hdrae_3frame(imx415, ae);
+	return 0;
 }
 
 static int imx415_get_channel_info(struct imx415 *imx415, struct rkmodule_channel_info *ch_info)
@@ -1810,78 +1876,68 @@ static int imx415_get_channel_info(struct imx415 *imx415, struct rkmodule_channe
 	return 0;
 }
 
+static int imx415_set_hdr_mode(struct imx415 *imx415, u32 hdr)
+{
+	const struct imx415_mode *cur = imx415->cur_mode;
+	struct i2c_client *client = imx415->client;
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&imx415->mutex);
+	if (cur->hdr_mode == hdr)
+		return 0;
+
+	for (i = 0; i < imx415->cfg_num; i++) {
+		const struct imx415_mode *mode = &supported_modes[i];
+
+		if (mode->width != cur->width || mode->height != cur->height ||
+		    mode->bus_fmt != cur->bus_fmt || mode->hdr_mode != hdr)
+			continue;
+
+		if (imx415->streaming) {
+			ret = imx415_write_reg(client, IMX415_GROUP_HOLD_REG,
+					       IMX415_REG_VALUE_08BIT, IMX415_GROUP_HOLD_START);
+			if (!ret)
+				ret = imx415_write_array(client, mode->reg_list);
+			ret = imx415_end_hold(client, ret);
+			if (ret)
+				return ret;
+		}
+		return imx415_apply_mode(imx415, mode);
+	}
+	return -EINVAL;
+}
+
 static long imx415_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 {
 	struct imx415 *imx415 = to_imx415(sd);
 	struct rkmodule_hdr_cfg *hdr;
 	struct rkmodule_channel_info *ch_info;
-	u32 i, h, w, stream;
+	u32 stream;
 	long ret = 0;
-	const struct imx415_mode *mode;
-	u64 pixel_rate = 0;
 	struct rkmodule_csi_dphy_param *dphy_param;
 
 	switch (cmd) {
 	case PREISP_CMD_SET_HDRAE_EXP:
-		if (imx415->cur_mode->hdr_mode == HDR_X2)
-			ret = imx415_set_hdrae(imx415, arg);
-		else if (imx415->cur_mode->hdr_mode == HDR_X3)
-			ret = imx415_set_hdrae_3frame(imx415, arg);
+		mutex_lock(&imx415->mutex);
+		ret = imx415_apply_hdrae(imx415, arg);
+		mutex_unlock(&imx415->mutex);
 		break;
 	case RKMODULE_GET_MODULE_INFO:
 		imx415_get_module_inf(imx415, (struct rkmodule_inf *)arg);
 		break;
 	case RKMODULE_GET_HDR_CFG:
 		hdr = (struct rkmodule_hdr_cfg *)arg;
+		mutex_lock(&imx415->mutex);
 		hdr->esp.mode = HDR_NORMAL_VC;
 		hdr->hdr_mode = imx415->cur_mode->hdr_mode;
+		mutex_unlock(&imx415->mutex);
 		break;
 	case RKMODULE_SET_HDR_CFG:
-		hdr = (struct rkmodule_hdr_cfg *)arg;
-		w = imx415->cur_mode->width;
-		h = imx415->cur_mode->height;
-		if (imx415_is_binning_60fps(imx415->cur_mode) &&
-		    hdr->hdr_mode == NO_HDR)
-			break;
-		for (i = 0; i < imx415->cfg_num; i++) {
-			if (w == supported_modes[i].width &&
-			    h == supported_modes[i].height &&
-			    supported_modes[i].hdr_mode == hdr->hdr_mode) {
-				imx415_change_mode(imx415, &supported_modes[i]);
-				break;
-			}
-		}
-		if (i == imx415->cfg_num) {
-			dev_err(&imx415->client->dev,
-				"not find hdr mode:%d %dx%d config\n",
-				hdr->hdr_mode, w, h);
-			ret = -EINVAL;
-		} else {
-			mode = imx415->cur_mode;
-			if (imx415->streaming) {
-				ret = imx415_write_reg(imx415->client, IMX415_GROUP_HOLD_REG,
-					IMX415_REG_VALUE_08BIT, IMX415_GROUP_HOLD_START);
-
-				ret |= imx415_write_array(imx415->client, imx415->cur_mode->reg_list);
-
-				ret |= imx415_write_reg(imx415->client, IMX415_GROUP_HOLD_REG,
-					IMX415_REG_VALUE_08BIT, IMX415_GROUP_HOLD_END);
-				if (ret)
-					return ret;
-			}
-			w = mode->hts_def - imx415->cur_mode->width;
-			h = mode->vts_def - mode->height;
-			mutex_lock(&imx415->mutex);
-			__v4l2_ctrl_modify_range(imx415->hblank, w, w, 1, w);
-			__v4l2_ctrl_modify_range(imx415->vblank, h,
-				IMX415_VTS_MAX - mode->height,
-				1, h);
-			__v4l2_ctrl_s_ctrl(imx415->link_freq, mode->mipi_freq_idx);
-			pixel_rate = (u32)link_freq_items[mode->mipi_freq_idx] / mode->bpp * 2 * IMX415_4LANES;
-			__v4l2_ctrl_s_ctrl_int64(imx415->pixel_rate,
-						 pixel_rate);
-			mutex_unlock(&imx415->mutex);
-		}
+		hdr = arg;
+		mutex_lock(&imx415->mutex);
+		ret = imx415_set_hdr_mode(imx415, hdr->hdr_mode);
+		mutex_unlock(&imx415->mutex);
 		break;
 	case RKMODULE_SET_QUICK_STREAM:
 
@@ -2082,8 +2138,7 @@ static int __imx415_start_stream(struct imx415 *imx415)
 	if (ret)
 		return ret;
 	if (imx415->has_init_exp && imx415->cur_mode->hdr_mode != NO_HDR) {
-		ret = imx415_ioctl(&imx415->subdev, PREISP_CMD_SET_HDRAE_EXP,
-			&imx415->init_hdrae_exp);
+		ret = imx415_apply_hdrae(imx415, &imx415->init_hdrae_exp);
 		if (ret) {
 			dev_err(&imx415->client->dev,
 				"init exp fail in hdr mode\n");
@@ -2407,28 +2462,44 @@ static const struct v4l2_subdev_ops imx415_subdev_ops = {
 	.pad	= &imx415_pad_ops,
 };
 
+/* SHR0 和 VMAX 均为低字节在前的 20 位寄存器 */
+static int imx415_write_timing(struct i2c_client *client, u16 reg, u32 value)
+{
+	int ret;
+
+	ret = imx415_write_reg(client, IMX415_GROUP_HOLD_REG,
+			       IMX415_REG_VALUE_08BIT, IMX415_GROUP_HOLD_START);
+	if (!ret)
+		ret = imx415_write_reg(client, reg, IMX415_REG_VALUE_08BIT,
+				       value & 0xff);
+	if (!ret)
+		ret = imx415_write_reg(client, reg + 1, IMX415_REG_VALUE_08BIT,
+				       (value >> 8) & 0xff);
+	if (!ret)
+		ret = imx415_write_reg(client, reg + 2, IMX415_REG_VALUE_08BIT,
+				       (value >> 16) & 0x0f);
+
+	return imx415_end_hold(client, ret);
+}
+
 static int imx415_set_ctrl(struct v4l2_ctrl *ctrl)
 {
-	struct imx415 *imx415 = container_of(ctrl->handler,
-					     struct imx415, ctrl_handler);
+	struct imx415 *imx415 = container_of(ctrl->handler, struct imx415, ctrl_handler);
 	struct i2c_client *client = imx415->client;
-	s64 max;
-	u32 vts = 0, val;
+	s64 max, def;
+	u32 vts, val, frame_length;
 	int ret = 0;
 	u32 shr0 = 0;
 
-	/* Propagate change of current control to all related controls */
-	switch (ctrl->id) {
-	case V4L2_CID_VBLANK:
-		if (imx415->cur_mode->hdr_mode == NO_HDR) {
-			/* Update max exposure while meeting expected vblanking */
-			max = imx415->cur_mode->height + ctrl->val - 8;
-			__v4l2_ctrl_modify_range(imx415->exposure,
-					 imx415->exposure->minimum, max,
-					 imx415->exposure->step,
-					 min_t(s64, max, imx415->cur_mode->exp_def));
-		}
-		break;
+	/* 垂直消隐变化时同步曝光范围 */
+	if (ctrl->id == V4L2_CID_VBLANK && imx415->cur_mode->hdr_mode == NO_HDR) {
+		max = imx415->cur_mode->height + ctrl->val - 8;
+		def = min_t(s64, max, imx415->cur_mode->exp_def);
+		ret = __v4l2_ctrl_modify_range(imx415->exposure,
+					       imx415->exposure->minimum, max,
+					       imx415->exposure->step, def);
+		if (ret)
+			return ret;
 	}
 
 	if (!pm_runtime_get_if_in_use(&client->dev))
@@ -2439,15 +2510,7 @@ static int imx415_set_ctrl(struct v4l2_ctrl *ctrl)
 		if (imx415->cur_mode->hdr_mode != NO_HDR)
 			goto ctrl_end;
 		shr0 = imx415->cur_vts - ctrl->val;
-		ret = imx415_write_reg(imx415->client, IMX415_LF_EXPO_REG_L,
-				       IMX415_REG_VALUE_08BIT,
-				       IMX415_FETCH_EXP_L(shr0));
-		ret |= imx415_write_reg(imx415->client, IMX415_LF_EXPO_REG_M,
-				       IMX415_REG_VALUE_08BIT,
-				       IMX415_FETCH_EXP_M(shr0));
-		ret |= imx415_write_reg(imx415->client, IMX415_LF_EXPO_REG_H,
-				       IMX415_REG_VALUE_08BIT,
-				       IMX415_FETCH_EXP_H(shr0));
+		ret = imx415_write_timing(client, IMX415_LF_EXPO_REG_L, shr0);
 		dev_dbg(&client->dev, "set exposure(shr0) %d = cur_vts(%d) - val(%d)\n",
 			shr0, imx415->cur_vts, ctrl->val);
 		break;
@@ -2464,31 +2527,19 @@ static int imx415_set_ctrl(struct v4l2_ctrl *ctrl)
 			ctrl->val);
 		break;
 	case V4L2_CID_VBLANK:
-		vts = ctrl->val + imx415->cur_mode->height;
-		/*
-		 * vts of hdr mode is double to correct T-line calculation.
-		 * Restore before write to reg.
-		 */
+		frame_length = ctrl->val + imx415->cur_mode->height;
 		if (imx415->cur_mode->hdr_mode == HDR_X2) {
-			vts = (vts + 3) / 4 * 4;
-			imx415->cur_vts = vts;
-			vts /= 2;
+			frame_length = roundup(frame_length, 4);
+			vts = frame_length / 2;
 		} else if (imx415->cur_mode->hdr_mode == HDR_X3) {
-			vts = (vts + 11) / 12 * 12;
-			imx415->cur_vts = vts;
-			vts /= 4;
+			frame_length = roundup(frame_length, 12);
+			vts = frame_length / 4;
 		} else {
-			imx415->cur_vts = vts;
+			vts = frame_length;
 		}
-		ret = imx415_write_reg(imx415->client, IMX415_VTS_REG_L,
-				       IMX415_REG_VALUE_08BIT,
-				       IMX415_FETCH_VTS_L(vts));
-		ret |= imx415_write_reg(imx415->client, IMX415_VTS_REG_M,
-				       IMX415_REG_VALUE_08BIT,
-				       IMX415_FETCH_VTS_M(vts));
-		ret |= imx415_write_reg(imx415->client, IMX415_VTS_REG_H,
-				       IMX415_REG_VALUE_08BIT,
-				       IMX415_FETCH_VTS_H(vts));
+		ret = imx415_write_timing(client, IMX415_VTS_REG_L, vts);
+		if (!ret)
+			imx415->cur_vts = frame_length;
 		dev_dbg(&client->dev, "set vblank 0x%x vts %d\n",
 			ctrl->val, vts);
 		break;
@@ -2568,7 +2619,7 @@ static int imx415_initialize_controls(struct imx415 *imx415)
 
 	vblank_def = mode->vts_def - mode->height;
 	imx415->vblank = v4l2_ctrl_new_std(handler, &imx415_ctrl_ops,
-				V4L2_CID_VBLANK, vblank_def,
+				V4L2_CID_VBLANK, mode->vblank_min,
 				IMX415_VTS_MAX - mode->height,
 				1, vblank_def);
 	imx415->cur_vts = mode->vts_def;
