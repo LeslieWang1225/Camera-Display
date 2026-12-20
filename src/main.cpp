@@ -20,6 +20,7 @@
 #include <stdexcept>
 
 namespace {
+// 信号处理只请求停止，资源回收由主流程完成。
 std::atomic<StopEvent*> signalTarget{nullptr};
 static_assert(decltype(signalTarget)::is_always_lock_free);
 void requestStop(int)
@@ -71,6 +72,7 @@ PreviewPath previewPath(const std::string& value)
     throw std::invalid_argument("Unknown preview path: " + value);
 }
 
+// 汇总命令行参数，分别传给采集和预览入口。
 struct Options {
     CaptureConfig config;
     uint32_t frames = 0;
@@ -80,6 +82,7 @@ struct Options {
     bool previewMode = false;
 };
 
+// 解析参数并检查模式间的选项约束。
 Options parse(int argc, char** argv)
 {
     Options options;
@@ -87,11 +90,13 @@ Options parse(int argc, char** argv)
     for (int index = 1; index < argc; ++index) {
         const std::string key = argv[index];
         if (key == "--yolo") {
+            // 检测依赖异步预览和结果图层，开启时同步启用三项能力。
             previewOptionsSet = true;
             options.preview.yolo = options.preview.osd = options.preview.async = true;
             continue;
         }
         if (key == "--async" || key == "--osd") {
+            // 无值开关处理后直接读取下一项，不消耗后续参数。
             previewOptionsSet = true;
             if (key == "--async")
                 options.preview.async = true;
@@ -99,6 +104,7 @@ Options parse(int argc, char** argv)
                 options.preview.osd = true;
             continue;
         }
+        // 其余选项必须成对提供名称和值，缺值时终止解析。
         if (index + 1 == argc)
             throw std::invalid_argument("Missing value for " + key);
         const std::string value = argv[++index];
@@ -120,6 +126,7 @@ Options parse(int argc, char** argv)
             options.config.crop = cropRect(value);
             options.config.useCrop = true;
         } else if (key == "--mode" && (value == "capture" || value == "preview")) {
+            // 未指定模式时保持采集模式，preview 才进入屏幕预览。
             options.previewMode = value == "preview";
         } else if (key == "--path") {
             options.preview.path = previewPath(value);
@@ -133,25 +140,32 @@ Options parse(int argc, char** argv)
     }
     // 预览输出由 DSI 模式决定，采集模式可单独设置宽高和帧数。
     if (options.previewMode) {
+        // 预览尺寸来自面板，禁止混用采集模式的尺寸、帧数和存样参数。
         if (options.frames || !options.sample.empty() || captureSizeSet)
             throw std::invalid_argument("Preview uses the native DSI size; use --duration and --crop");
+        // 当前检测流程只支持 RGA 预览路径。
         if (options.preview.yolo && options.preview.path != PreviewPath::Rga)
             throw std::invalid_argument("--yolo requires --path rga");
         if (options.seconds) options.preview.seconds = static_cast<int>(options.seconds);
+        // RGA 预览要求全幅输入，显式裁切仅交给 CPU 路径处理。
         if (options.config.useCrop && options.preview.path == PreviewPath::Rga)
             throw std::invalid_argument("--path rga uses the full sensor view; omit --crop");
         if (options.config.useCrop)
             options.preview.crop = options.config.crop;
     } else if (previewOptionsSet) {
+        // 即使选项出现在 --mode 之前，也在解析结束后统一拒绝模式冲突。
         throw std::invalid_argument("--path, --drm-device, --async, --osd and --yolo require preview mode");
     }
+    // 未给帧数和时长时默认采集十秒；同时给出时由先到的上限结束。
     if (!options.frames && !options.seconds)
         options.seconds = 10;
+    // NV12 色度按 2×2 亮度块采样，宽高都必须为偶数。
     if ((options.config.width | options.config.height) % 2)
         throw std::invalid_argument("NV12 requires even width and height");
     return options;
 }
 
+// 按帧数或时长采集，可选保存一帧 NV12 样本。
 int runCapture(const Options& options, AiqManager& aiq, const StopEvent& stopRequested)
 {
     using Clock = std::chrono::steady_clock;
@@ -183,6 +197,7 @@ int runCapture(const Options& options, AiqManager& aiq, const StopEvent& stopReq
         const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(waitUntil - now).count();
         CameraFrame frame{};
         const auto status = camera.dequeue(frame, static_cast<int>(waitMs + 1), stopRequested.fd());
+        // 停止立即退出，暂时无帧则继续等待，不计为采集故障。
         if (status == DequeueResult::Stopped) break;
         if (status == DequeueResult::Again)
             continue;
@@ -203,6 +218,7 @@ int runCapture(const Options& options, AiqManager& aiq, const StopEvent& stopReq
         }
         if (!(frame.flags & V4L2_BUF_FLAG_ERROR)) aiq.observeFrame();
         stats.observe(frame);
+        // 错误帧只计数；有效帧满足预热或帧数上限条件后才存样。
         if (frame.flags & V4L2_BUF_FLAG_ERROR) {
             ++errors;
         } else if (!saved && !options.sample.empty() &&
@@ -232,6 +248,7 @@ int main(int argc, char** argv)
         sigemptyset(&action.sa_mask);
         if (sigaction(SIGINT, &action, nullptr) || sigaction(SIGTERM, &action, nullptr))
             throw std::system_error(errno, std::generic_category(), "sigaction");
+        // 帮助与交互界面是独立入口，不进入普通命令行模式解析。
         if (argc == 2 && std::string(argv[1]) == "--help") {
             usage();
             return 0;
@@ -241,11 +258,14 @@ int main(int argc, char** argv)
         auto options = parse(argc, argv);
         std::optional<QGuiApplication> gui;
         if (options.preview.osd) {
+            // 只有需要绘制图层时才初始化 Qt，使用离屏平台生成像素。
             qputenv("QT_QPA_PLATFORM", "offscreen");
             gui.emplace(argc, argv);
         }
+        // 先确认相机独占，再建立媒体、3A 和显示会话。
         AiqManager::checkExclusive();
         MediaController media(options.config.device);
+        // 未指定设备时选用实际拓扑中的主路；检测也要求预览使用主路。
         if (options.config.device.empty()) options.config.device = media.nodes().mainPath;
         if (options.preview.yolo && !media.usesMainPath(options.config.device))
             throw std::invalid_argument("--yolo requires the RKISP MainPath");
@@ -253,6 +273,7 @@ int main(int argc, char** argv)
         {
             AiqManager aiq(media);
             if (options.previewMode) {
+                // 预览分支按需创建检测器，再启动显示与采集流水线。
                 std::optional<YoloDetector> detector;
                 if (options.preview.yolo) {
                     options.preview.detector = &detector.emplace();
@@ -263,9 +284,11 @@ int main(int argc, char** argv)
                 DsiOutput display(options.preview.drmDevice);
                 displayStream(options.preview, display, aiq, stopRequested);
             } else {
+                // 采集分支只统计或存样，不创建显示输出。
                 result = runCapture(options, aiq, stopRequested);
             }
         }
+        // AIQ 与视频流退出作用域后再恢复媒体配置。
         media.restore();
         return result;
     } catch (const std::exception& error) {

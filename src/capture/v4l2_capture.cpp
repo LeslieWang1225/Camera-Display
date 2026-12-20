@@ -17,6 +17,7 @@
 namespace {
 constexpr auto captureType = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 
+// 仅重试信号中断，其余错误保留给调用方处理。
 int retryIoctl(int fd, unsigned long request, void* arg)
 {
     int result;
@@ -180,6 +181,7 @@ DequeueResult V4L2Capture::dequeue(CameraFrame& frame, int timeoutMs, int stopEv
         return DequeueResult::Again;
     if (ready < 0)
         throw std::system_error(errno, std::generic_category(), "poll");
+    // 停止事件优先于帧交付，避免停流后继续处理新帧。
     if (events[1].revents & POLLIN) return DequeueResult::Stopped;
     if (events[1].revents) throw std::runtime_error("Invalid stop event");
     const auto& event = events[0];
@@ -195,6 +197,7 @@ DequeueResult V4L2Capture::dequeue(CameraFrame& frame, int timeoutMs, int stopEv
     }
     if (buffer.index >= buffers_.size() || buffers_[buffer.index].dequeued)
         throw std::runtime_error("Invalid DQBUF buffer index");
+    // 出队后槽位归调用方持有，防止重复交付或重复回队。
     auto& memory = buffers_[buffer.index];
     memory.dequeued = true;
     if (buffer.length != 1 || plane.bytesused > memory.length ||

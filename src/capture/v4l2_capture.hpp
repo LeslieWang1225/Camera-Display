@@ -56,10 +56,13 @@ public:
     const v4l2_rect& crop() const { return crop_; }
     std::size_t bufferCount() const { return buffers_.size(); }
     void start();
+    // 等待帧或停止事件；成功出队后由调用方负责归还槽位。
     DequeueResult dequeue(CameraFrame& frame, int timeoutMs, int stopEventFd);
     // 确认下游已读完后，才把槽位归还给驱动。
     void requeue(uint32_t index);
+    // 目标需预分配为紧排 NV12 大小，复制时去除行尾填充。
     void copyNv12(const CameraFrame& frame, std::vector<uint8_t>& pixels);
+    // 按驱动布局保存原始 NV12，包含 stride 对齐填充。
     void saveFrame(const CameraFrame& frame, const std::string& path) const;
     void close();
 

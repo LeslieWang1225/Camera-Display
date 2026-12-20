@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 namespace {
+// 旋转后宽高互换，双缓冲交替承担处理目标和显示扫描。
 struct DoubleBuffer : FrameProcessor {
     DoubleBuffer(const DsiOutput& display, const CaptureFormat& input, bool map)
     {
@@ -78,6 +79,7 @@ public:
                                              RK_FORMAT_YCbCr_420_SP, target.pitch, panelHeight);
         const im_rect inputRect{0, 0, static_cast<int>(format.width), static_cast<int>(format.height)};
         const im_rect outputRect{0, 0, panelWidth, panelHeight};
+        // 同步等待 RGA 完成后才能归还源槽位。
         const auto result = improcess(source, destination, {}, inputRect, outputRect, {},
                                       IM_SYNC | IM_HAL_TRANSFORM_ROT_270);
         if (result != IM_STATUS_SUCCESS)
@@ -137,6 +139,7 @@ void rotatePlane(const uint8_t* src, unsigned width, unsigned height, uint8_t* d
                 }
             }
         }
+        // 不足完整分块的边缘按像素复制。
         for (; y < height; ++y)
             for (unsigned i = 0; i < count; ++i)
                 std::memcpy(dst + size_t(width - 1 - x - i) * pitch + y * bytes,
@@ -172,6 +175,7 @@ public:
 std::unique_ptr<FrameProcessor> FrameProcessor::create(const PreviewConfig& config,
                                                         V4L2Capture& camera, DsiOutput& display)
 {
+    // 根据预览参数选择硬件旋转或 CPU 旋转，实现共用显示接口。
     switch (config.path) {
     case PreviewPath::Rga: return std::make_unique<RgaProcessor>(camera, display);
     case PreviewPath::Cpu: return std::make_unique<CpuProcessor>(camera, display);

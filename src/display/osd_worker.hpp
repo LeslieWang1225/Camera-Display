@@ -17,6 +17,7 @@ public:
     explicit OsdWorker(Draw draw) : draw_(std::move(draw)), thread_([this] { run(); }) {}
     ~OsdWorker() { stop(); }
 
+    // 合并尚未绘制的请求，仅保留最新统计快照。
     void request(Stats stats)
     {
         {
@@ -46,6 +47,7 @@ public:
         wake_.notify_one();
     }
 
+    // 未提交的过期图层可立即释放，不改变当前扫描槽位。
     void discard()
     {
         {
@@ -55,6 +57,7 @@ public:
         wake_.notify_one();
     }
 
+    // 翻页确认后，新图层成为扫描槽，旧扫描槽才可再次写入。
     void flipped()
     {
         {
@@ -72,6 +75,7 @@ public:
     }
 
 private:
+    // 绘制时避开扫描中、待翻页和已就绪的图层。
     int freeSlot() const
     {
         for (int i = 0; i < 3; ++i)
@@ -91,6 +95,7 @@ private:
                 const auto stats = latest_;
                 requested_ = false;
                 const int slot = freeSlot();
+                // 绘制回调不持有调度锁，显示线程仍可确认翻页。
                 lock.unlock();
                 const bool updated = draw_(slot, stats);
                 lock.lock();

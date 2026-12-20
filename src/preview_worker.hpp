@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+// 帧描述附带提交时的计数与出队时刻，供显示统计使用。
 struct PreviewFrame {
     CameraFrame frame;
     uint32_t captured;
@@ -31,6 +32,7 @@ public:
         : camera_(camera), async_(async), render_(std::move(render))
     {
         if (async_) {
+            // 异步模式独立启动显示线程，并要求足够的采集缓冲槽。
             if (camera.bufferCount() < 6)
                 throw std::runtime_error("Async preview requires six capture buffers");
             returned_.reserve(camera.bufferCount());
@@ -44,6 +46,7 @@ public:
                 std::chrono::steady_clock::time_point dequeued)
     {
         if (!async_) {
+            // 同步模式直接在采集线程渲染，完成后再处理下一帧。
             render_({frame, captured, 0, dequeued});
             return;
         }
@@ -63,6 +66,7 @@ public:
         ready_.notify_one();
     }
 
+    // 异步模式记录待归还槽位，交由采集线程统一回队。
     void release(uint32_t index)
     {
         if (!async_) {
@@ -77,6 +81,7 @@ public:
     void stage(Stage value) { stage_.store(value, std::memory_order_relaxed); }
     const std::array<uint32_t, StageCount>& dropsDuring() const { return dropsDuring_; }
 
+    // 由采集线程调用，并把显示线程异常带回调用方。
     void recycle()
     {
         if (!async_)
@@ -89,6 +94,7 @@ public:
         returned_.clear();
     }
 
+    // 等待显示任务结束后回收槽位，返回被替换的帧数。
     uint32_t finish()
     {
         join();
@@ -119,6 +125,7 @@ private:
                     return;
                 const auto next = *pending_;
                 pending_.reset();
+                // 渲染期间释放队列锁，允许采集线程继续提交最新帧。
                 lock.unlock();
                 render_(next);
             }

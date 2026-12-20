@@ -9,11 +9,13 @@
 
 using ProfileClock = std::chrono::steady_clock;
 
+// 使用单调时钟计算阶段耗时，单位为毫秒。
 inline double profileMs(ProfileClock::time_point start, ProfileClock::time_point end)
 {
     return std::chrono::duration<double, std::milli>(end - start).count();
 }
 
+// 由 COURSE_PROFILE 控制采样，汇总均值、P95 和最大值。
 class PipelineProfile {
 public:
     const bool enabled = std::getenv("COURSE_PROFILE") != nullptr;
@@ -30,6 +32,7 @@ public:
     {
         if (samples_.empty())
             return;
+        // 原地排序仅用于统计，调用后不再保留采样顺序。
         std::sort(samples_.begin(), samples_.end());
         const auto count = samples_.size();
         const auto p95 = samples_[(count - 1) * 95 / 100];

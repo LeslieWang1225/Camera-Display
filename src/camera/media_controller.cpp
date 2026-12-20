@@ -51,6 +51,7 @@ dev_t deviceId(const std::string& path)
     return info.st_rdev;
 }
 
+// 用设备号解析路径，并验证 sysfs 返回的节点确实对应此实体。
 std::string devicePath(const media_entity_desc& entity)
 {
     const auto& id = entity.dev;
@@ -65,6 +66,7 @@ std::string devicePath(const media_entity_desc& entity)
     throw std::runtime_error(std::string("Cannot resolve entity: ") + entity.name);
 }
 
+// 仅接受连接完整且能够追溯到 IMX415 的 RKISP 拓扑。
 CameraNodes enumerate(const Node& media)
 {
     media_device_info info{};
@@ -163,6 +165,7 @@ MediaController::MediaController(const std::string& device)
         if (nodes_.sensor.empty()) continue;
         if (requested && requested != deviceId(nodes_.mainPath) && requested != deviceId(nodes_.selfPath))
             continue;
+        // 持有媒体设备锁直到恢复结束，防止同类会话并发修改。
         if (flock(media.fd, LOCK_EX | LOCK_NB) < 0)
             throw std::system_error(errno, std::generic_category(), "Lock " + media.name);
         original_ = read();
@@ -241,6 +244,7 @@ MediaController::State MediaController::read() const
     return state;
 }
 
+// 按链路顺序写入配置，再回读检查驱动是否调整了请求值。
 void MediaController::apply(State state)
 {
     const auto expected = state;
@@ -263,6 +267,7 @@ bool MediaController::usesMainPath(const std::string& path) const
     return deviceId(path) == deviceId(nodes_.mainPath);
 }
 
+// 在 1080p 的 30/60 帧模式间切换，写入失败时尝试恢复上一状态。
 void MediaController::toggle()
 {
     const auto previous = read();

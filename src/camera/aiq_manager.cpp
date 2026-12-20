@@ -20,6 +20,7 @@ void checkAiq(XCamReturn ret, const char* stage)
         throw std::runtime_error(std::string("RKAIQ ") + stage + " failed: " + std::to_string(ret));
 }
 
+// 为 60 帧模式设置固定帧率，避免自动曝光改变出帧节奏。
 void fixBin60(rk_aiq_sys_ctx_t* ctx)
 {
     Uapi_ExpSwAttrV2_t ae{};
@@ -51,6 +52,7 @@ AiqManager::AiqManager(MediaController& media)
 {
     checkExclusive();
     const auto& nodes = media.nodes();
+    // 核对视频节点绑定的传感器与媒体拓扑一致。
     const char* bound = rk_aiq_uapi2_sysctl_getBindedSnsEntNmByVd(nodes.mainPath.c_str());
     if (!bound || nodes.sensorName != bound)
         throw std::runtime_error("RKAIQ sensor binding mismatch for " + nodes.mainPath);
@@ -98,6 +100,7 @@ void AiqManager::streamStarted()
     mark("start_to_streamon");
 }
 
+// LSC、白平衡增益及原始域白平衡、曝光模块全部开启才视为就绪。
 bool AiqManager::ready() const
 {
     std::ifstream status(statusPath_);

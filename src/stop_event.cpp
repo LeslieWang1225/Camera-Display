@@ -16,6 +16,7 @@ StopEvent::~StopEvent() { close(fd_); }
 
 void StopEvent::request() noexcept
 {
+    // 保留被中断代码的 errno，供信号处理入口安全调用。
     const int saved = errno;
     requested_.store(true);
     const uint64_t value = 1;
@@ -31,5 +32,6 @@ void StopEvent::reset()
         if (errno == EAGAIN) break;
         if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "Read eventfd");
     }
+    // 清空唤醒计数后再复位停止标志。
     requested_ = false;
 }

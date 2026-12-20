@@ -11,6 +11,7 @@ public:
     StopEvent& operator=(const StopEvent&) = delete;
     int fd() const { return fd_; }
     explicit operator bool() const { return requested_.load(); }
+    // 可重复请求，同时设置标志并唤醒文件描述符等待者。
     void request() noexcept;
     void reset();
 

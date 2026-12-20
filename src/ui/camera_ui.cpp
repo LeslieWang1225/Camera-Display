@@ -29,6 +29,7 @@ const QRect preview(28, 1766, 264, 124), detection(308, 1766, 264, 124),
 
 void text(QPainter& p, QRect area, const QString& value, int size, QColor color, bool bold = false)
 {
+    // 各绘制线程独立缓存字体，避免重复构造。
     static thread_local QHash<int, QFont> fonts;
     const int key = size * 2 + bold;
     auto it = fonts.find(key);
@@ -94,6 +95,7 @@ QImage standby(const QString& error, int fps)
     return image;
 }
 
+// 缓存顶栏、底栏及数字字形，向 OSD 返回发生变化的区域。
 class Panel final : public PreviewPanel {
     using Clock = std::chrono::steady_clock;
     QImage bars_{width, header + footer, QImage::Format_ARGB32_Premultiplied};
@@ -118,6 +120,7 @@ public:
     {
         const auto now = Clock::now();
         const double seconds = std::chrono::duration<double>(now - last_).count();
+        // 首次显示或统计间隔不足时使用占位值。
         const bool valid = cap_ && seconds >= 0.95;
         const bool first = values_[0].isEmpty();
         auto rate = [&](unsigned n, unsigned prev) {
@@ -224,6 +227,7 @@ struct Capabilities {
     bool operator[](size_t bit) const { return bits[bit / 8] & (1u << (bit % 8)); }
 };
 
+// 将单点与多点 evdev 事件统一转换为界面按钮操作。
 class Touch {
     int fd_ = -1, slot_ = 0;
     input_absinfo xRange_{}, yRange_{};
@@ -231,6 +235,7 @@ class Touch {
     struct Contact { int x = -1, y = -1; bool down = false; };
     std::vector<Contact> contacts_;
 
+    // 设备坐标归一化到界面设计尺寸，与按钮命中区域一致。
     static int scale(int v, const input_absinfo& range, int size)
     {
         return std::clamp(int(int64_t(v - range.minimum) * (size - 1) /
@@ -270,6 +275,7 @@ public:
             tracking_ = tracking;
             if (mt && axes[ABS_MT_SLOT]) ioctl(candidate, EVIOCGABS(ABS_MT_SLOT), &slotRange);
             contacts_.resize(std::clamp(slotRange.maximum, 0, 63) + 1);
+            // 优先使用直接触摸屏，其余候选设备作为备选。
             if (props[INPUT_PROP_DIRECT]) break;
         }
         if (fd_ < 0) std::fprintf(stderr, "Touch unavailable. Use p/d/f/q with Enter.\n");
@@ -298,6 +304,7 @@ public:
             nextContact_ = false;
             const auto it = std::find_if(contacts_.begin(), contacts_.end(), [](const Contact& c) { return c.down; });
             if (it == contacts_.end()) { sent_ = false; continue; }
+            // 同一次按压只触发一次操作，全部松开后才重新允许触发。
             if (sent_ || it->x < 0 || it->y < 0) continue;
             sent_ = true;
             if (preview.contains(it->x, it->y)) return 'p';
@@ -323,11 +330,14 @@ int runCameraUi(int argc, char** argv, const StopEvent& quit)
     bool switching = false;
     StopEvent stop, done;
     YoloDetector detector;
+    // 初始进入待机；startAi 保存下一轮预览需要恢复的检测状态。
     bool live = false, exiting = false, startAi = false;
     QString error;
     std::unique_ptr<Panel> panel;
     std::thread session;
+    // 每轮会话在后台运行待机或预览，通过 done 通知界面线程。
     auto start = [&] {
+        // 上轮线程已结束，复位停止和完成事件后再创建新会话。
         stop.reset();
         done.reset();
         panel = std::make_unique<Panel>(mode.fps(), screen);
@@ -337,6 +347,7 @@ int runCameraUi(int argc, char** argv, const StopEvent& quit)
         session = std::thread([&] {
             try {
                 if (live) {
+                    // 预览会话准备检测能力，实际是否推理由 startAi 控制。
                     PreviewConfig config;
                     config.async = config.osd = config.yolo = true;
                     config.panel = panel.get();
@@ -347,6 +358,7 @@ int runCameraUi(int argc, char** argv, const StopEvent& quit)
                     AiqManager aiq(mode);
                     displayStream(config, display, aiq, stop);
                 } else {
+                    // 待机仅展示静态界面，不启动相机采集和 3A。
                     const auto image = standby(error, mode.fps()).scaled(screen);
                     displayStandby(display, image.constBits(), image.bytesPerLine(), stop);
                 }
@@ -355,6 +367,7 @@ int runCameraUi(int argc, char** argv, const StopEvent& quit)
                     error = QString::fromUtf8(e.what());
                 std::fprintf(stderr, "UI session: %s\n", e.what());
                 if (live && !stop) {
+                    // 非主动停止的预览故障尝试回退尚未确认的帧率切换。
                     try {
                         AiqManager::checkExclusive();
                         mode.rollback();
@@ -366,20 +379,26 @@ int runCameraUi(int argc, char** argv, const StopEvent& quit)
             done.request();
         });
     };
+    // 预览和帧率切换先停止当前会话，检测开关可在预览中直接更新。
     auto action = [&](char key) {
         if (quit || key == 'q') {
+            // 先标记退出并唤醒当前会话，等待资源释放后结束事件循环。
             exiting = true;
             stop.request();
             if (std::getenv("COURSE_PROFILE")) std::fprintf(stderr, "profile stop_received ui\n");
         } else if (!stop && !done) {
+            // 会话正在停止或已经结束时忽略切换，避免重复发起操作。
             if (key == 'f') {
+                // 保存检测开关，停流后切换帧率，下一轮保持当前待机或预览模式。
                 startAi = panel->detect;
                 switching = true;
                 stop.request();
             } else if (key == 'p' || (key == 'd' && !live)) {
+                // p 切换待机与预览；待机按 d 则直接进入带检测的预览。
                 startAi = key == 'd';
                 stop.request();
             } else if (key == 'd') {
+                // 预览中只切换副路检测，主路视频会话继续运行。
                 const auto begin = std::chrono::steady_clock::now();
                 const bool enabled = !panel->detect;
                 detector.enable(enabled);
@@ -388,6 +407,7 @@ int runCameraUi(int argc, char** argv, const StopEvent& quit)
                     panel->toggleUs = std::chrono::duration_cast<std::chrono::microseconds>(
                         begin.time_since_epoch()).count();
                     panel->detect = enabled;
+                    // 立即请求刷新按钮和检测框，无需等待周期统计更新。
                     if (panel->redraw) panel->redraw();
                 }
                 std::printf("ui detector=%s request_ms=%.3f\n", enabled ? "on" : "off",
@@ -395,6 +415,7 @@ int runCameraUi(int argc, char** argv, const StopEvent& quit)
             }
         }
     };
+    // 将键盘、触摸、进程信号和会话结束事件接入 Qt 事件循环。
     QSocketNotifier input(STDIN_FILENO, QSocketNotifier::Read);
     QObject::connect(&input, &QSocketNotifier::activated, [&] {
         char key;
@@ -414,12 +435,15 @@ int runCameraUi(int argc, char** argv, const StopEvent& quit)
     });
     QSocketNotifier finished(done.fd(), QSocketNotifier::Read);
     QObject::connect(&finished, &QSocketNotifier::activated, [&] {
+        // 等待相机和 AIQ 释放后，才切换模式或启动下一轮。
         session.join();
         if (exiting || quit || (!live && !stop)) {
+            // 主动退出返回成功；待机会话非主动结束时按异常退出。
             app.exit(exiting || quit ? 0 : 1);
             return;
         }
         if (switching) {
+            // 帧率切换在旧会话释放后执行，不翻转 live 状态。
             switching = false;
             error.clear();
             try {
@@ -428,9 +452,11 @@ int runCameraUi(int argc, char** argv, const StopEvent& quit)
             } catch (const std::exception& e) {
                 error = QString::fromUtf8(e.what());
                 std::fprintf(stderr, "FPS switch: %s\n", e.what());
+                // 切换失败回到待机，展示错误并允许用户重新启动。
                 live = false;
             }
         } else {
+            // 普通停止或预览故障后转入另一模式，启动预览时清除旧错误。
             live = !live;
             if (live) error.clear();
         }

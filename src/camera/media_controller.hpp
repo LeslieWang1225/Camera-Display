@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 
+// 从实际媒体拓扑解析节点路径，不依赖固定的 video 编号。
 struct CameraNodes {
     std::string driver, sensorName, sensor, isp, mainPath, selfPath;
 };
@@ -21,11 +22,13 @@ public:
     const v4l2_rect& outputCrop() const { return outputCrop_; }
     bool usesMainPath(const std::string& path) const;
     void toggle();
+    // 新会话就绪后清除切换回退点，原始配置仍保留到退出。
     void confirm() { previous_.reset(); }
     void rollback();
     void restore();
 
 private:
+    // 同时保存传感器、ISP 与两路视频裁切，供完整回读和恢复。
     struct State {
         v4l2_subdev_format sensor{}, sink{}, source{};
         v4l2_subdev_frame_interval interval{};

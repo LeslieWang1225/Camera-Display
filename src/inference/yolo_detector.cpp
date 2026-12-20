@@ -31,7 +31,9 @@ void check(bool ok, const char* operation)
 
 }
 
+// 模型及双槽张量跨检测会话复用，采集源句柄按会话释放。
 struct YoloDetector::Model {
+    // 每槽独立持有上下文和输入输出，供流水线交替使用。
     struct Slot {
         rknn_context ctx{};
         rknn_tensor_mem* rgb = nullptr;
@@ -78,6 +80,7 @@ struct YoloDetector::Model {
 
     void start()
     {
+        // 模型与标签相对可执行文件定位，不依赖当前工作目录。
         char exe[PATH_MAX];
         const auto size = readlink("/proc/self/exe", exe, sizeof(exe));
         check(size > 0 && size < PATH_MAX, "Resolve executable");
@@ -88,6 +91,7 @@ struct YoloDetector::Model {
             check(std::getline(file, label) && !label.empty(), "Missing COCO labels");
         auto path = dir + "yolov8n.rknn";
         try {
+            // 优先读取原生输出，布局不兼容时回退到预分配 NCHW。
             initialize(path, true);
         } catch (const std::runtime_error& e) {
             std::fprintf(stderr, "RKNN native unavailable (%s), using preallocated NCHW\n", e.what());
@@ -201,6 +205,7 @@ struct YoloDetector::Model {
         auto dst = wrapbuffer_handle(slots[index]->target, side, side, RK_FORMAT_RGB_888, side, side);
         dst.color_space_mode = IM_YUV_TO_RGB_BT601_FULL;
         const auto submitting = Clock::now();
+        // 横向副路旋转为竖向有效区，灰边补齐到正方形输入。
         auto rc = improcess(src, dst, {}, {0, 0, side, height}, {padding, 0, height, side}, {},
                             IM_SYNC | IM_HAL_TRANSFORM_ROT_270);
         rga.add(profileMs(submitting, Clock::now()));
@@ -264,14 +269,18 @@ void YoloDetector::enable(bool on)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     enabled_ = on;
+    // 开关变化后立即清空已发布结果，避免继续展示旧检测框。
     latest_ = {};
     if (!on) {
+        // 关闭只结束当前采集与推理会话，控制线程仍可等待下次开启。
         if (!stop_) stoppedAt_ = Clock::now();
         stop_.request();
     }
+    // 开启时唤醒控制线程；关闭时让等待者重新检查状态。
     wake_.notify_one();
 }
 
+// 控制线程等待启用通知，每次启用建立独立的副路采集会话。
 void YoloDetector::start(const std::string& device, int targetWidth, int targetHeight)
 {
     width_ = targetWidth;
@@ -283,7 +292,9 @@ void YoloDetector::start(const std::string& device, int targetWidth, int targetH
             std::unique_lock<std::mutex> lock(mutex_);
             for (;;) {
                 wake_.wait(lock, [&] { return enabled_ || closing_; });
+                // finish 请求彻底退出；普通关闭则在本轮结束后回到等待。
                 if (closing_) return;
+                // 每次重新开启前清除上一轮停止事件，再启动副路。
                 stop_.reset();
                 lock.unlock();
                 run(device);
@@ -312,6 +323,7 @@ void YoloDetector::finish()
     if (!thread_.joinable()) return;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        // 同时唤醒空闲控制线程与正在采集的线程，确保两种状态都能退出。
         closing_ = true;
         if (!stop_) stoppedAt_ = Clock::now();
         stop_.request();
@@ -331,11 +343,13 @@ void YoloDetector::run(const std::string& device)
     config.bufferCount = 6;
     V4L2Capture camera(config);
     if (!model_) {
+        // 首次开启才加载模型，后续开启复用模型和张量资源。
         auto model = std::make_unique<Model>();
         model->start();
         model_ = std::move(model);
         std::puts("yolo model loaded");
     }
+    // 模型加载期间若收到关闭请求，直接退出，不再启动采集流。
     if (stop_) return;
     auto& detector = *model_;
     detector.import.reset();
@@ -367,6 +381,7 @@ void YoloDetector::run(const std::string& device)
     };
     std::mutex gate;
     std::condition_variable changed;
+    // pending 等待 NPU 推理，ready 等待 CPU 解码；均只保存一个任务。
     std::optional<Job> pending, ready;
     std::exception_ptr failure;
     auto fail = [&] {
@@ -412,6 +427,7 @@ void YoloDetector::run(const std::string& device)
                 {
                     std::lock_guard<std::mutex> publish(mutex_);
                     if (stop_) return;
+                    // 仅发布结果快照，显示线程无需等待推理完成。
                     latest_ = {samples, std::move(tracked), Clock::now()};
                     age.add(profileMs(job.dequeued, latest_.published));
                 }
@@ -462,6 +478,7 @@ void YoloDetector::run(const std::string& device)
         stop_.request();
         changed.notify_all();
     }
+    // 两个工作线程退出后，才释放采集源和输出资源。
     npu.join();
     if (cpu.joinable()) cpu.join();
     if (failure) std::rethrow_exception(failure);

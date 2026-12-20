@@ -22,6 +22,7 @@ QFont font(const char* family, int size, bool bold)
     return value;
 }
 
+// 小幅坐标与分数变化沿用旧图层，降低无明显变化时的绘制频率。
 bool sameOverlay(const std::vector<Detection>& painted, const std::vector<Detection>& latest)
 {
     return painted.size() == latest.size() &&
@@ -33,6 +34,7 @@ bool sameOverlay(const std::vector<Detection>& painted, const std::vector<Detect
            });
 }
 
+// 每个显示槽独立记录旧框区域和待同步的界面区域。
 struct Layer {
     uint8_t* pixels = nullptr;
     uint32_t pitch = 0;
@@ -49,6 +51,7 @@ struct Layer {
         return size_t(bytes) * rect.height();
     }
 
+    // 裁剪后复制图像条带，repeat 允许用同一源行填充竖边。
     size_t strip(const QImage& image, QRect dst, QRect clip, int sourceY = 0, bool repeat = false, int sourceX = 0)
     {
         const auto area = dst.intersected(clip);
@@ -83,6 +86,7 @@ struct Layer {
         return bytes;
     }
 
+    // 紧排存放的顶栏和底栏分别映射到屏幕顶部与底部。
     size_t copyPanel(const QImage& image, int header, int height)
     {
         size_t bytes = 0;
@@ -213,6 +217,7 @@ struct OsdRenderer::State {
         }
     }
 
+    // 将边框和标签组织为小块，最终只向有效视口复制。
     void drawBoxes(const std::vector<Detection>& boxes)
     {
         patches.clear();
@@ -239,6 +244,7 @@ struct OsdRenderer::State {
         regions &= viewport;
     }
 
+    // 图层版本落后时补齐状态栏，版本一致则跳过复制。
     size_t syncBar(Layer& layer)
     {
         if (layer.uiVersion == uiVersion) return 0;
@@ -293,10 +299,12 @@ bool OsdRenderer::update(int slot, unsigned captured, unsigned displayed, unsign
     const auto now = Clock::now();
     const double seconds = std::chrono::duration<double>(now - s.last).count();
     const bool stats = !s.captured || seconds >= 1.0;
+    // 非强制刷新且统计未到期时，结果未更新或视觉变化很小就复用图层。
     if (!force && !stats && (s.generation == results.generation || sameOverlay(s.drawn, results.boxes)))
         return false;
 
     if (stats || force) {
+        // 周期刷新更新统计，强制刷新立即反映检测开关等交互变化。
         if (panel_) {
             QRegion dirty;
             s.panelBars = &panel_->paint(captured, displayed, results.generation, detecting, dirty);
@@ -316,6 +324,7 @@ bool OsdRenderer::update(int slot, unsigned captured, unsigned displayed, unsign
     if (boxes_) s.drawBoxes(s.drawn);
     const auto drawn = Clock::now();
     auto& layer = s.layers.at(slot);
+    // 仅清除旧框独占区域，当前框覆盖区域随后直接重绘。
     const auto stale = layer.prevBoxRects - s.regions;
     size_t bytes = layer.erase(stale);
     const auto cleared = Clock::now();

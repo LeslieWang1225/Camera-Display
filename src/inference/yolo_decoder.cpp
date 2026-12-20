@@ -28,6 +28,7 @@ namespace {
 constexpr int grid[] = {80, 40, 20};
 constexpr float confidence = 0.25f;
 
+// 用查表 softmax 求 16 个离散距离分量的期望值。
 float distance(const int8_t* data, int cells, const ExpTable& table)
 {
     int maximum = data[0];
@@ -69,6 +70,7 @@ Decoder::Decoder(const Quantizations& quant, Layout layout) : layout_(layout), q
     for (int h = 0; h < 3; ++h) {
         tables_[h] = makeExpTable(quant_[3 * h].scale);
         const auto& q = quant_[3 * h + 2];
+        // 预先把置信度门限转换到汇总分数的量化域。
         int threshold = -128;
         while (threshold < 128 && (threshold - q.zp) * q.scale < confidence)
             ++threshold;
@@ -92,6 +94,7 @@ void Decoder::decodeHead(int head, const Tensors& data)
     const int block = packed ? 8 : 1;
     for (int pos = 0; pos < cells; ++pos) {
         if (sum[pos * block] < threshold) continue;
+        // 统一普通通道优先布局与八通道分块布局的寻址。
         const auto offset = [&](int c) {
             return packed ? (c / 8 * cells + pos) * 8 + c % 8 : c * cells + pos;
         };
@@ -157,6 +160,7 @@ void Decoder::decode(const Tensors& data, const Transform& t, Results& results)
     boxes_.clear();
     for (int h = 0; h < 3; ++h) decodeHead(h, data);
 
+    // 置信度相同时按生成顺序排序，保证抑制结果稳定。
     order_.resize(boxes_.size());
     std::iota(order_.begin(), order_.end(), 0);
     std::sort(order_.begin(), order_.end(), [&](int a, int b) {

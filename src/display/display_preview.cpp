@@ -15,6 +15,7 @@
 
 namespace {
 using Clock = std::chrono::steady_clock;
+// 丢弃预热帧，仅把达到预热要求的有效帧交给预览流水线。
 std::optional<CameraFrame> captureFrame(V4L2Capture& camera, const StopEvent& stopRequested, AiqManager& aiq)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -48,6 +49,7 @@ CaptureConfig captureConfig(const PreviewConfig& preview, uint32_t panelWidth, u
     const auto& crop = preview.crop;
     config.useCrop = crop.width != 0;
     if (config.useCrop) {
+        // 裁切坐标和尺寸须满足 NV12 偶数对齐，并与面板宽高比兼容。
         if (crop.left < 0 || crop.top < 0 || !crop.height ||
             (crop.left | crop.top | crop.width | crop.height) % 2)
             throw std::invalid_argument("NV12 crop must be even and nonempty");
@@ -62,6 +64,7 @@ CaptureConfig captureConfig(const PreviewConfig& preview, uint32_t panelWidth, u
     return config;
 }
 
+// 分别统计采集、显示、主动替换和各处理阶段的耗时。
 struct PipelineStats {
     PipelineProfile queue, osdProfile, processingProfile, commit, flipWait, endToEnd, service;
     PipelineProfile osdRedraw, osdReuse, redrawService, reuseService, resultToFlip;
@@ -169,6 +172,7 @@ struct PipelineStats {
     }
 };
 
+// 串联采集、图像旋转、OSD 与翻页，并管理会话资源的退出顺序。
 class PreviewPipeline {
     const PreviewConfig& config;
     DsiOutput& display;
@@ -187,8 +191,10 @@ class PreviewPipeline {
     const Detections emptyResults{};
     std::optional<OsdWorker> painter;
 
+    // 同步绘制使用双缓冲，独立绘制线程使用三缓冲。
     void prepareOsd()
     {
+        // 未启用图层时跳过分配和初始化，预览仅输出视频。
         if (!config.osd) return;
         bool enabled = config.yolo;
         if (config.panel) {
@@ -217,8 +223,10 @@ class PreviewPipeline {
         const bool changed = wasDetecting != detecting || toggle != drawnToggle;
         drawnToggle = toggle;
         wasDetecting = detecting;
+        // 开关状态变化时清除旧结果，避免显示上一轮检测框。
         if (changed) results = {};
         if (config.detector) config.detector->read(results);
+        // 关闭检测后即使后台还有旧快照，也不交给绘制器显示。
         if (!detecting) results = {};
         const auto& input = boxes ? results : emptyResults;
         const bool updated = statusBar.update(slot, frameStats.captured, frameStats.displayed,
@@ -237,6 +245,7 @@ class PreviewPipeline {
     {
         worker.stage(PreviewWorker::Flip);
         if (!stats.displayed) {
+            // 首帧同步设置显示模式；后续帧改用异步提交和翻页确认。
             display.present(video, osd);
             return;
         }
@@ -263,9 +272,11 @@ class PreviewPipeline {
         int slot = -1;
         const OsdWorker::Stats info{next.captured, stats.displayed, next.skipped};
         if (painter) {
+            // 独立绘制线程接收最新统计，首帧先使用预先准备的图层。
             painter->request(info);
             if (!stats.displayed) slot = 0;
         } else if (config.osd) {
+            // 无独立绘制线程时，在显示流程内同步更新双缓冲图层。
             const int target = stats.osdUpdates % 2;
             if (drawOsd(target, info)) slot = target;
         }
@@ -280,6 +291,7 @@ class PreviewPipeline {
         // 等视频处理完成后再取就绪图层，未完成时沿用当前扫描图层。
         if (painter && stats.displayed)
             slot = painter->take();
+        // 丢弃开关切换前绘制的图层，防止旧状态覆盖新界面。
         if (slot >= 0 && stats.displayed && config.panel) {
             std::lock_guard<std::mutex> lock(config.panel->control);
             if (toggleUs[slot] != config.panel->toggleUs) {
@@ -307,6 +319,7 @@ class PreviewPipeline {
         worker.stage(PreviewWorker::Idle);
     }
 
+    // 采集线程统一处理出队与回队，错误帧直接归还。
     void capture(PreviewWorker& worker, CameraFrame acquired, Clock::time_point deadline)
     {
         auto dequeued = Clock::now();
@@ -366,6 +379,7 @@ public:
         aiq.streamStarted();
         const auto first = captureFrame(camera, stopRequested, aiq);
         if (!first) {
+            // 预热期间收到停止请求时正常返回，不启动后续工作线程。
             if (stats.queue.enabled) std::fprintf(stderr, "profile stop_received warmup\n");
             return;
         }
@@ -380,9 +394,11 @@ public:
                 }
             }
         } detection{config.detector};
+        // 主路预热完成后启动检测控制线程，实际开流仍受检测开关控制。
         if (config.detector) config.detector->start(config.selfPath, display.width(), display.height());
         // 预览统计从预热后的首帧开始。
         const auto start = Clock::now();
+        // 交互预览等待用户停止；命令行预览按配置时长自动结束。
         const auto deadline = config.panel ? Clock::time_point::max() : start + std::chrono::seconds(config.seconds);
         const auto& format = camera.format();
         const auto& region = camera.crop();
@@ -394,6 +410,7 @@ public:
                     format.width, format.height, format.stride, acquired.offsets[0], acquired.offsets[1],
                     camera.bufferCount());
         std::printf("async=%d osd=%d\n", config.async, config.osd);
+        // 需要异步图层时才创建绘制线程，其余情况由显示线程绘制。
         if (asyncOsd)
             painter.emplace([this](int slot, OsdWorker::Stats info) { return drawOsd(slot, info); });
         // 注销回调后才允许销毁绘制线程。
@@ -414,6 +431,7 @@ public:
         capture(worker, acquired, deadline);
         if (stopRequested && stats.queue.enabled) std::fprintf(stderr, "profile stop_received preview\n");
         if (config.detector) config.detector->enable(false);
+        // 先等显示与绘制任务退出，再销毁它们引用的资源。
         stats.skipped = worker.finish();
         if (painter) painter->finish();
         stats.reportDrops(worker, boxes, asyncOsd, config.panel != nullptr);
@@ -442,6 +460,7 @@ void displayStandby(DsiOutput& display, const uint8_t* pixels, uint32_t pitch, c
     for (unsigned y = 0; y < display.height(); ++y)
         std::memcpy(panel->pixels + y * panel->pitch, pixels + y * pitch, display.width() * 4);
     display.present(background, panel);
+    // 待机画面无需重复提交，阻塞等待切换或退出通知。
     pollfd wake{stop.fd(), POLLIN, 0};
     while (poll(&wake, 1, -1) < 0)
         if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "Standby");

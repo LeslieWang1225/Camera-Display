@@ -6,6 +6,7 @@
 // 统一按驱动时间戳计算采集帧率。未知帧率时不推断跳重配对。
 struct CaptureStats {
     uint32_t count = 0;
+    // gaps 记录缺失序号数，pairs 单列时间吻合的跳号与重号组合。
     uint64_t gaps = 0, pairs = 0;
 
     double fps() const
@@ -27,6 +28,7 @@ struct CaptureStats {
             ++pairs;
         }
         pendingUs = 0;
+        // 无符号差值支持序号回绕，半区间限制排除倒退序号。
         if (count && step > 1 && step < (uint32_t(1) << 31)) {
             if (!gaps && !pairs)
                 std::fprintf(stderr, "Capture sequence jump after %u frames: %u -> %u delta_us=%llu\n",

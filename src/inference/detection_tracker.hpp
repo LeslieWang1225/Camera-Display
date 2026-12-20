@@ -7,6 +7,7 @@
 #include <cmath>
 #include <utility>
 
+// 按重叠度关联相邻检测，平滑坐标并延迟确认类别变化。
 class DetectionTracker {
 public:
     std::vector<Detection> update(const std::vector<Detection>& boxes)
@@ -22,6 +23,7 @@ public:
                     matches.push_back({i, j, overlap});
             }
         }
+        // 优先匹配重叠最大的组合，每条轨迹和每个检测框最多使用一次。
         std::stable_sort(matches.begin(), matches.end(),
                          [](const Match& a, const Match& b) { return a.overlap > b.overlap; });
         for (const auto& match : matches) {
@@ -36,6 +38,7 @@ public:
             if (track.missed)
                 track.votes = 0;
         }
+        // 短暂漏检时保留显示框，连续漏检超过两次才移除。
         tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(),
                                      [](const Track& track) { return track.missed > 2; }), tracks_.end());
         for (size_t i = 0; i < boxes.size(); ++i) {
@@ -101,6 +104,7 @@ private:
                 display.score += 0.35f * (box.score - display.score);
                 return;
             }
+            // 新类别需连续匹配四次，减少类别标签闪烁。
             if (candidate != box.name) {
                 candidate = box.name;
                 votes = 0;

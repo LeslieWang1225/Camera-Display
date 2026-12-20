@@ -115,6 +115,7 @@ struct Plane : Object {
         if (!fb) return;
         add(req, "SRC_X", 0);
         add(req, "SRC_Y", 0);
+        // DRM 源矩形使用 16.16 定点数，目标矩形使用整数像素。
         add(req, "SRC_W", uint64_t(fb->width) << 16);
         add(req, "SRC_H", uint64_t(fb->height) << 16);
         add(req, "CRTC_X", x);
@@ -258,6 +259,7 @@ struct DsiOutput::State {
                     card.value, connector.id, crtc.id, mode.hdisplay, mode.vdisplay, video.id, primary.id);
     }
 
+    // 为 NV12 视频选择空闲叠加平面，为 ARGB 图层选择主平面。
     void selectPlanes()
     {
         std::unique_ptr<drmModePlaneRes, decltype(&drmModeFreePlaneResources)> planes(
@@ -318,6 +320,7 @@ void DsiOutput::present(const DisplayBuffer& video, const DisplayBuffer& osd)
         s.video.add(req, "rotation", DRM_MODE_ROTATE_0);
     const auto srcW = video->width;
     const auto srcH = video->height;
+    // 保持视频宽高比并居中，剩余区域由输出背景填充。
     const auto w = std::min(width(), height() * srcW / srcH);
     const auto h = std::min(height(), width() * srcH / srcW);
     s.video.configure(req, s.crtc.id, video, (width() - w) / 2, (height() - h) / 2, w, h);
@@ -350,6 +353,7 @@ void DsiOutput::submit(const DisplayBuffer& video, const DisplayBuffer& osd)
     check(drmModeAtomicCommit(fd(), req.get(), DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK,
                               &s) == 0, "Submit DSI flip");
     s.pending = true;
+    // 提交后的缓冲需持有到翻页完成，避免内核扫描时被释放。
     s.nextVideo = video;
     s.nextOsd = osd;
 }
@@ -380,6 +384,7 @@ void DsiOutput::waitFlip()
         check(ready == 1 && (pending.revents & POLLIN), "Wait for display event");
         check(drmHandleEvent(fd(), &event) == 0, "Read display event");
     }
+    // 完成事件到达后更新扫描引用，此时旧视频缓冲才可复用。
     s.scanning = std::move(s.nextVideo);
     if (s.nextOsd) s.overlay = std::move(s.nextOsd);
 }

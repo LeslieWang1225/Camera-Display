@@ -15,6 +15,7 @@ class QRegion;
 
 // 交互层只接收图层和计数，不接触相机像素。
 struct PreviewPanel {
+    // 检测开关与重绘回调由界面和绘制线程共享，访问时需持锁。
     std::mutex control;
     bool detect = false;
     int64_t toggleUs = 0;
@@ -25,12 +26,14 @@ struct PreviewPanel {
     virtual ~PreviewPanel() = default;
 };
 
+// 将待机画面复制到显示图层，并等待停止事件。
 void displayStandby(DsiOutput& display, const uint8_t* pixels, uint32_t pitch, const StopEvent& stop);
 int runCameraUi(int argc, char** argv, const StopEvent& quit);
 
 // 默认由 RGA 旋转全幅 NV12，CPU 路径使用相同视野和方向。
 enum class PreviewPath { Rga, Cpu };
 
+// 汇总预览选项；detector 与 panel 均由调用方持有。
 struct PreviewConfig {
     PreviewPath path = PreviewPath::Rga;
     std::string device, selfPath;
