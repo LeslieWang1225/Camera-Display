@@ -1,23 +1,27 @@
 #include "display/display_preview.hpp"
-#include "camera_mode.hpp"
+#include "display/drm_display.hpp"
+#include "camera/aiq_manager.hpp"
+#include "camera/media_controller.hpp"
 
+#include "inference/yolo_detector.hpp"
+#include <algorithm>
 #include <QGuiApplication>
 #include <QImage>
 #include <QPainter>
-#include <QTimer>
+#include <QSocketNotifier>
 #include <QDir>
 #include <chrono>
 #include <cstdio>
-#include <cstring>
+#include <QHash>
 #include <thread>
 #include <memory>
 #include <fcntl.h>
 #include <linux/input.h>
-#include <poll.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
 namespace {
+// 布局与触摸使用设计坐标，输出按 DSI 首选模式缩放。
 constexpr int width = 1080, height = 1920, header = 112, footer = 184;
 const QColor navy("#0c1825"), white("#f3f8ff"), mint("#54e2bf"), muted("#9eb3c9");
 const QRect preview(28, 1766, 264, 124), detection(308, 1766, 264, 124),
@@ -25,10 +29,16 @@ const QRect preview(28, 1766, 264, 124), detection(308, 1766, 264, 124),
 
 void text(QPainter& p, QRect area, const QString& value, int size, QColor color, bool bold = false)
 {
-    QFont font("Noto Sans SC");
-    font.setPixelSize(size);
-    font.setBold(bold);
-    p.setFont(font);
+    static thread_local QHash<int, QFont> fonts;
+    const int key = size * 2 + bold;
+    auto it = fonts.find(key);
+    if (it == fonts.end()) {
+        QFont font("Noto Sans SC");
+        font.setPixelSize(size);
+        font.setBold(bold);
+        it = fonts.insert(key, font);
+    }
+    p.setFont(it.value());
     p.setPen(color);
     p.drawText(area, Qt::AlignCenter, value);
 }
@@ -91,125 +101,238 @@ class Panel final : public PreviewPanel {
     unsigned cap_ = 0, shown_ = 0, samples_ = 0;
     bool ai_ = false;
     int fps_;
+    QSize screen_;
+    QImage scaled_;
+    QString values_[3];
+    QImage buttons_[2];
+    QHash<QChar, QImage> glyphs_;
+    QImage loading_, disabled_;
 
 public:
-    explicit Panel(int fps) : fps_(fps) {}
+    Panel(int fps, QSize screen) : fps_(fps), screen_(screen) {}
 
-    void paint(uint8_t* pixels, uint32_t pitch, unsigned captured, unsigned displayed,
-               unsigned samples, bool ai) override
+    int headerHeight() const override { return qRound(header * double(screen_.height()) / height); }
+
+    const QImage& paint(unsigned captured, unsigned displayed, unsigned samples,
+                        bool ai, QRegion& dirty) override
     {
-        auto now = Clock::now();
-        double seconds = std::chrono::duration<double>(now - last_).count();
-        if (seconds >= 0.95 || ai != ai_ || (!cap_ && captured)) {
-            const bool valid = cap_ && seconds >= 0.95;
-            auto rate = [&](unsigned n, unsigned prev) {
-                return valid ? QString::number((n - prev) / seconds, 'f', 1) : QString("--");
-            };
-            bars_.fill(navy);
-            QPainter p(&bars_);
-            p.setRenderHint(QPainter::Antialiasing);
-            lens(p, {64, 56}, 32);
-            text(p, {112, 0, 230, header}, "视觉终端", 40, white, true);
-            auto metric = [&](int x, QString title, QString value) {
-                text(p, {x, 4, 220, 39}, title, 23, muted);
-                text(p, {x, 39, 220, 66}, value, 40, white, true);
-            };
-            metric(365, "采集 FPS", rate(captured, cap_));
-            metric(596, "显示 FPS", rate(displayed, shown_));
-            metric(827, "推理 FPS", !ai ? "关闭" : (ai_ && samples ? rate(samples, samples_) : "加载中"));
-            p.translate(0, header + footer - height);
-            buttons(p, true, ai, fps_);
-            if (valid)
-                std::printf("ui rates capture=%.2f display=%.2f inference=%.2f\n",
-                            (captured-cap_)/seconds, (displayed-shown_)/seconds,
-                            ai && ai_ ? (samples-samples_)/seconds : 0.);
-            last_ = now;
-            cap_ = captured;
-            shown_ = displayed;
-            samples_ = samples;
-            ai_ = ai;
+        const auto now = Clock::now();
+        const double seconds = std::chrono::duration<double>(now - last_).count();
+        const bool valid = cap_ && seconds >= 0.95;
+        const bool first = values_[0].isEmpty();
+        auto rate = [&](unsigned n, unsigned prev) {
+            return valid && n >= prev ? QString::number((n - prev) / seconds, 'f', 1) : QString("--");
+        };
+        QPainter p(&bars_);
+        p.setRenderHint(QPainter::Antialiasing);
+        if (first) {
+            barsBackground(p, ai);
+            dirty = bars_.rect();
+        } else if (ai != ai_) {
+            const QRect area = detection.translated(0, header + footer - height);
+            p.drawImage(area.topLeft(), buttons_[ai]);
+            dirty += area;
         }
-        // 只同步上下控制区，保留中间检测框和独立视频层。
-        for (int y = 0; y < bars_.height(); ++y) {
-            const int row = y < header ? y : y + height - bars_.height();
-            std::memcpy(pixels + row * pitch, bars_.constScanLine(y), width * 4);
+        auto metric = [&](int index, int x, QString title, QString value) {
+            if (values_[index] == value) return;
+            values_[index] = value;
+            const QRect area(x, 39, 220, 66);
+            p.fillRect(area, navy);
+            if (first) text(p, {x, 4, 220, 39}, title, 23, muted);
+            drawValue(p, area, value);
+            dirty += area;
+        };
+        metric(0, 365, "采集 FPS", rate(captured, cap_));
+        metric(1, 596, "显示 FPS", rate(displayed, shown_));
+        metric(2, 827, "推理 FPS", !ai ? "关闭" : (ai_ && samples ? rate(samples, samples_) : "加载中"));
+        if (valid)
+            std::printf("ui rates capture=%.2f display=%.2f inference=%.2f\n",
+                        (captured-cap_)/seconds, (displayed-shown_)/seconds,
+                        ai && ai_ && samples >= samples_ ? (samples-samples_)/seconds : 0.);
+        last_ = now;
+        cap_ = captured;
+        shown_ = displayed;
+        samples_ = samples;
+        ai_ = ai;
+        if (screen_ == QSize(width, height)) return bars_;
+        if (!dirty.isEmpty()) {
+            scaled_ = bars_.scaled(screen_.width(), qRound((header + footer) * double(screen_.height()) / height));
+            dirty = scaled_.rect();
+        }
+        return scaled_;
+    }
+
+private:
+    // 数字与状态字样在开流前栅格化，更新时仅拼接已有像素。
+    void drawValue(QPainter& p, const QRect& area, const QString& value)
+    {
+        if (value == "关闭" || value == "加载中") {
+            p.drawImage(area.topLeft(), value == "关闭" ? disabled_ : loading_);
+            return;
+        }
+        int length = 0;
+        for (auto c : value) {
+            auto it = glyphs_.constFind(c);
+            if (it == glyphs_.constEnd()) {
+                text(p, area, value, 40, white, true);
+                return;
+            }
+            length += it->width();
+        }
+        int x = area.x() + (area.width() - length) / 2;
+        for (auto c : value) {
+            const auto& glyph = glyphs_.constFind(c).value();
+            p.drawImage(x, area.y(), glyph);
+            x += glyph.width();
+        }
+    }
+
+    void barsBackground(QPainter& p, bool ai)
+    {
+        p.fillRect(bars_.rect(), navy);
+        lens(p, {64, 56}, 32);
+        text(p, {112, 0, 230, header}, "视觉终端", 40, white, true);
+        auto raster = [&](const QString& value, int w) {
+            QImage image(w, 66, bars_.format());
+            image.fill(navy);
+            QPainter painter(&image);
+            text(painter, image.rect(), value, 40, white, true);
+            return image;
+        };
+        const QFontMetrics metrics(p.font());
+        for (auto c : QStringLiteral("0123456789.-"))
+            glyphs_.insert(c, raster(c, metrics.horizontalAdvance(c)));
+        loading_ = raster("加载中", 220);
+        disabled_ = raster("关闭", 220);
+        p.save();
+        p.translate(0, header + footer - height);
+        buttons(p, true, ai, fps_);
+        p.restore();
+        for (int i = 0; i < 2; ++i) {
+            buttons_[i] = QImage(detection.size(), bars_.format());
+            QPainter button(&buttons_[i]);
+            button.setRenderHint(QPainter::Antialiasing);
+            button.translate(-detection.topLeft());
+            buttons(button, true, i, fps_);
         }
     }
 };
 
+template<size_t Count>
+struct Capabilities {
+    unsigned char bits[(Count + 7) / 8]{};
+    bool operator[](size_t bit) const { return bits[bit / 8] & (1u << (bit % 8)); }
+};
+
 class Touch {
-    int fd_ = -1;
+    int fd_ = -1, slot_ = 0;
     input_absinfo xRange_{}, yRange_{};
-    int x_ = -1, y_ = -1;
-    bool down_ = false, sent_ = false;
+    bool multi_ = false, tracking_ = false, sent_ = false, nextContact_ = false;
+    struct Contact { int x = -1, y = -1; bool down = false; };
+    std::vector<Contact> contacts_;
+
+    static int scale(int v, const input_absinfo& range, int size)
+    {
+        return std::clamp(int(int64_t(v - range.minimum) * (size - 1) /
+                              (range.maximum - range.minimum)), 0, size - 1);
+    }
+
 public:
     Touch()
     {
         for (const auto& name : QDir("/dev/input").entryList({"event*"}, QDir::System)) {
             const auto path = "/dev/input/" + name;
-            int fd = open(path.toLocal8Bit().constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-            if (fd < 0) continue;
-            char id[128]{};
-            if (ioctl(fd, EVIOCGNAME(sizeof(id)), id) > 0 && std::strstr(id, "dsi1_ts_gt9") &&
-                ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &xRange_) == 0 &&
-                ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &yRange_) == 0 &&
-                xRange_.maximum > xRange_.minimum && yRange_.maximum > yRange_.minimum) {
-                fd_ = fd;
-                std::printf("ui touch=%s\n", id);
-                return;
+            int candidate = open(path.toLocal8Bit().constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (candidate < 0) continue;
+            Capabilities<EV_CNT> events;
+            Capabilities<ABS_CNT> axes;
+            Capabilities<INPUT_PROP_CNT> props;
+            Capabilities<KEY_CNT> keys;
+            ioctl(candidate, EVIOCGPROP(sizeof(props)), &props);
+            ioctl(candidate, EVIOCGBIT(EV_KEY, sizeof(keys)), &keys);
+            ioctl(candidate, EVIOCGBIT(0, sizeof(events)), &events);
+            ioctl(candidate, EVIOCGBIT(EV_ABS, sizeof(axes)), &axes);
+            const bool mt = axes[ABS_MT_POSITION_X] && axes[ABS_MT_POSITION_Y];
+            const bool tracking = mt && axes[ABS_MT_SLOT] && axes[ABS_MT_TRACKING_ID];
+            input_absinfo x{}, y{}, slotRange{};
+            if (!events[EV_ABS] || (!tracking && !keys[BTN_TOUCH]) ||
+                ioctl(candidate, EVIOCGABS(mt ? ABS_MT_POSITION_X : ABS_X), &x) < 0 ||
+                ioctl(candidate, EVIOCGABS(mt ? ABS_MT_POSITION_Y : ABS_Y), &y) < 0 ||
+                x.maximum <= x.minimum || y.maximum <= y.minimum) {
+                close(candidate);
+                continue;
             }
-            close(fd);
+            if (fd_ >= 0) close(fd_);
+            fd_ = candidate;
+            xRange_ = x;
+            yRange_ = y;
+            multi_ = mt;
+            tracking_ = tracking;
+            if (mt && axes[ABS_MT_SLOT]) ioctl(candidate, EVIOCGABS(ABS_MT_SLOT), &slotRange);
+            contacts_.resize(std::clamp(slotRange.maximum, 0, 63) + 1);
+            if (props[INPUT_PROP_DIRECT]) break;
         }
-        std::fprintf(stderr, "Touch unavailable. Use p/d/f/q with Enter.\n");
+        if (fd_ < 0) std::fprintf(stderr, "Touch unavailable. Use p/d/f/q with Enter.\n");
+        else std::printf("ui touch slots=%zu tracking=%d\n", contacts_.size(), tracking_);
     }
     ~Touch() { if (fd_ >= 0) close(fd_); }
+    int fd() const { return fd_; }
 
     char action()
     {
         input_event ev{};
-        while (fd_ >= 0 && read(fd_, &ev, sizeof(ev)) == sizeof(ev)) {
-            if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
-                down_ = ev.value;
-                if (!down_) { sent_ = false; x_ = y_ = -1; }
+        while (read(fd_, &ev, sizeof(ev)) == sizeof(ev)) {
+            // 无 SLOT 的协议 A 用 BTN_TOUCH 释放，只处理首个触点。
+            if (!tracking_ && ev.type == EV_SYN && ev.code == SYN_MT_REPORT) nextContact_ = true;
+            if (ev.type == EV_ABS && ev.code == ABS_MT_SLOT) slot_ = ev.value;
+            if (ev.type == EV_KEY && ev.code == BTN_TOUCH && !tracking_) {
+                contacts_[0].down = ev.value != 0;
             }
-            if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_X)
-                x_ = (ev.value - xRange_.minimum) * width / (xRange_.maximum - xRange_.minimum);
-            if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_Y)
-                y_ = (ev.value - yRange_.minimum) * height / (yRange_.maximum - yRange_.minimum);
-            if (ev.type == EV_SYN && ev.code == SYN_REPORT && down_ && !sent_ && x_ >= 0 && y_ >= 0) {
-                sent_ = true;
-                if (preview.contains(x_, y_)) return 'p';
-                if (detection.contains(x_, y_)) return 'd';
-                if (frameRate.contains(x_, y_)) return 'f';
-                if (exitKey.contains(x_, y_)) return 'q';
+            if (ev.type == EV_ABS && !nextContact_ && unsigned(slot_) < contacts_.size()) {
+                auto& c = contacts_[slot_];
+                if (tracking_ && ev.code == ABS_MT_TRACKING_ID) c.down = ev.value >= 0;
+                if (ev.code == (multi_ ? ABS_MT_POSITION_X : ABS_X)) c.x = scale(ev.value, xRange_, width);
+                if (ev.code == (multi_ ? ABS_MT_POSITION_Y : ABS_Y)) c.y = scale(ev.value, yRange_, height);
             }
+            if (ev.type != EV_SYN || ev.code != SYN_REPORT) continue;
+            nextContact_ = false;
+            const auto it = std::find_if(contacts_.begin(), contacts_.end(), [](const Contact& c) { return c.down; });
+            if (it == contacts_.end()) { sent_ = false; continue; }
+            if (sent_ || it->x < 0 || it->y < 0) continue;
+            sent_ = true;
+            if (preview.contains(it->x, it->y)) return 'p';
+            if (detection.contains(it->x, it->y)) return 'd';
+            if (frameRate.contains(it->x, it->y)) return 'f';
+            if (exitKey.contains(it->x, it->y)) return 'q';
         }
-        pollfd input{STDIN_FILENO, POLLIN, 0};
-        char key;
-        if (poll(&input, 1, 0) > 0 && (input.revents & POLLIN) && read(0, &key, 1) == 1)
-            return key;
         return 0;
     }
 };
 }
 
-int runCameraUi(int argc, char** argv, const std::atomic<bool>& quit)
+int runCameraUi(int argc, char** argv, const StopEvent& quit)
 {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QGuiApplication app(argc, argv);
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     Touch touch;
-    CameraMode mode;
+    AiqManager::checkExclusive();
+    MediaController mode;
+    DsiOutput display(PreviewConfig{}.drmDevice);
+    const QSize screen(display.width(), display.height());
     bool switching = false;
-    std::atomic<bool> stop{false}, done{false};
+    StopEvent stop, done;
+    YoloDetector detector;
     bool live = false, exiting = false, startAi = false;
     QString error;
     std::unique_ptr<Panel> panel;
     std::thread session;
     auto start = [&] {
-        stop = done = false;
-        panel = std::make_unique<Panel>(mode.fps());
+        stop.reset();
+        done.reset();
+        panel = std::make_unique<Panel>(mode.fps(), screen);
         panel->detect = live && startAi;
+        if (live) detector.enable(startAi);
         std::printf("ui live=%d\n", live);
         session = std::thread([&] {
             try {
@@ -217,57 +340,90 @@ int runCameraUi(int argc, char** argv, const std::atomic<bool>& quit)
                     PreviewConfig config;
                     config.async = config.osd = config.yolo = true;
                     config.panel = panel.get();
+                    config.detector = &detector;
                     config.sensorFps = mode.fps();
-                    try {
-                        displayStream(config, stop);
-                    } catch (const AiqStartupError& e) {
-                        // 会话已退流，只针对参数未生效重试一次。
-                        if (!stop) {
-                            std::fprintf(stderr, "%s, restarting 3A once\n", e.what());
-                            mode.restartAiq();
-                            if (!stop) displayStream(config, stop);
-                        }
-                    }
+                    config.device = mode.nodes().mainPath;
+                    config.selfPath = mode.nodes().selfPath;
+                    AiqManager aiq(mode);
+                    displayStream(config, display, aiq, stop);
                 } else {
-                    const auto image = standby(error, mode.fps());
-                    displayStandby(image.constBits(), stop);
+                    const auto image = standby(error, mode.fps()).scaled(screen);
+                    displayStandby(display, image.constBits(), image.bytesPerLine(), stop);
                 }
             } catch (const std::exception& e) {
                 if (!stop || !live)
                     error = QString::fromUtf8(e.what());
                 std::fprintf(stderr, "UI session: %s\n", e.what());
+                if (live && !stop) {
+                    try {
+                        AiqManager::checkExclusive();
+                        mode.rollback();
+                    } catch (const std::exception& rollback) {
+                        std::fprintf(stderr, "Camera rollback: %s\n", rollback.what());
+                    }
+                }
             }
-            done = true;
+            done.request();
         });
     };
-    QTimer timer;
-    QObject::connect(&timer, &QTimer::timeout, [&] {
-        const auto key = touch.action();
+    auto action = [&](char key) {
         if (quit || key == 'q') {
             exiting = true;
-            stop = true;
+            stop.request();
+            if (std::getenv("COURSE_PROFILE")) std::fprintf(stderr, "profile stop_received ui\n");
         } else if (!stop && !done) {
             if (key == 'f') {
                 startAi = panel->detect;
                 switching = true;
-                stop = true;
+                stop.request();
             } else if (key == 'p' || (key == 'd' && !live)) {
                 startAi = key == 'd';
-                stop = true;
+                stop.request();
             } else if (key == 'd') {
-                panel->detect = !panel->detect;
+                const auto begin = std::chrono::steady_clock::now();
+                const bool enabled = !panel->detect;
+                detector.enable(enabled);
+                {
+                    std::lock_guard<std::mutex> lock(panel->control);
+                    panel->toggleUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                        begin.time_since_epoch()).count();
+                    panel->detect = enabled;
+                    if (panel->redraw) panel->redraw();
+                }
+                std::printf("ui detector=%s request_ms=%.3f\n", enabled ? "on" : "off",
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
             }
         }
-        if (!done) return;
+    };
+    QSocketNotifier input(STDIN_FILENO, QSocketNotifier::Read);
+    QObject::connect(&input, &QSocketNotifier::activated, [&] {
+        char key;
+        const auto n = read(STDIN_FILENO, &key, 1);
+        if (n == 1) action(key);
+        else if (!n || errno != EINTR) input.setEnabled(false);
+    });
+    std::unique_ptr<QSocketNotifier> finger;
+    if (touch.fd() >= 0) {
+        finger = std::make_unique<QSocketNotifier>(touch.fd(), QSocketNotifier::Read);
+        QObject::connect(finger.get(), &QSocketNotifier::activated, [&] { action(touch.action()); });
+    }
+    QSocketNotifier signal(quit.fd(), QSocketNotifier::Read);
+    QObject::connect(&signal, &QSocketNotifier::activated, [&] {
+        signal.setEnabled(false);
+        action('q');
+    });
+    QSocketNotifier finished(done.fd(), QSocketNotifier::Read);
+    QObject::connect(&finished, &QSocketNotifier::activated, [&] {
         session.join();
-        if (exiting || (!live && !stop)) {
-            app.exit(exiting ? 0 : 1);
+        if (exiting || quit || (!live && !stop)) {
+            app.exit(exiting || quit ? 0 : 1);
             return;
         }
         if (switching) {
             switching = false;
             error.clear();
             try {
+                AiqManager::checkExclusive();
                 mode.toggle();
             } catch (const std::exception& e) {
                 error = QString::fromUtf8(e.what());
@@ -281,11 +437,11 @@ int runCameraUi(int argc, char** argv, const std::atomic<bool>& quit)
         start();
     });
     start();
-    timer.start(16);
     const int result = app.exec();
-    stop = true;
+    stop.request();
     if (session.joinable())
         session.join();
+    display.restore();
     mode.restore();
     return result;
 }

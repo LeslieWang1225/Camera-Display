@@ -18,6 +18,8 @@ class PipelineProfile {
 public:
     const bool enabled = std::getenv("COURSE_PROFILE") != nullptr;
 
+    void reset() { samples_.clear(); }
+
     void add(double milliseconds)
     {
         if (enabled)

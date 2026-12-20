@@ -11,7 +11,7 @@
 *.o
 *.a
 *.so
-!/third_party/rknn/lib/aarch64/librknnrt.so
+!/rknn/lib/aarch64/librknnrt.so
 *.dtb
 
 # 本地依赖和调试输出

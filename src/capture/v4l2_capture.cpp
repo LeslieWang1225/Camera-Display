@@ -1,5 +1,6 @@
 #include "v4l2_capture.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -71,8 +72,7 @@ V4L2Capture::V4L2Capture(const CaptureConfig& config)
         actual.fmt.pix_mp.width = config.width;
         actual.fmt.pix_mp.height = config.height;
         actual.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
-        for (auto& plane : actual.fmt.pix_mp.plane_fmt)
-            plane = {};
+        std::fill_n(actual.fmt.pix_mp.plane_fmt, VIDEO_MAX_PLANES, v4l2_plane_pix_format{});
         checkedIoctl(fd_, VIDIOC_S_FMT, &actual, "S_FMT");
         formatSet_ = true;
         // 读回并校验驱动最终采用的布局。
@@ -169,17 +169,20 @@ void V4L2Capture::start()
     streaming_ = true;
 }
 
-DequeueResult V4L2Capture::dequeue(CameraFrame& frame, int timeoutMs)
+DequeueResult V4L2Capture::dequeue(CameraFrame& frame, int timeoutMs, int stopEventFd)
 {
     // 先等设备可读，再从非阻塞队列取出一帧。
-    pollfd event{fd_, POLLIN, 0};
-    const int ready = poll(&event, 1, timeoutMs);
+    pollfd events[] = {{fd_, POLLIN, 0}, {stopEventFd, POLLIN, 0}};
+    const int ready = poll(events, 2, timeoutMs);
     if (ready == 0)
         return DequeueResult::Timeout;
     if (ready < 0 && errno == EINTR)
         return DequeueResult::Again;
     if (ready < 0)
         throw std::system_error(errno, std::generic_category(), "poll");
+    if (events[1].revents & POLLIN) return DequeueResult::Stopped;
+    if (events[1].revents) throw std::runtime_error("Invalid stop event");
+    const auto& event = events[0];
     if (!(event.revents & POLLIN) || (event.revents & (POLLNVAL | POLLHUP)))
         throw std::runtime_error("Unexpected capture poll event");
 
@@ -214,18 +217,17 @@ void V4L2Capture::requeue(uint32_t index)
     queue(index);
 }
 
-void V4L2Capture::copyNv12Crop(const CameraFrame& frame, const v4l2_rect& crop,
-                             std::vector<uint8_t>& pixels)
+void V4L2Capture::copyNv12(const CameraFrame& frame, std::vector<uint8_t>& pixels)
 {
     auto& memory = buffers_.at(frame.index);
     if (!memory.dequeued || (frame.flags & V4L2_BUF_FLAG_ERROR))
         throw std::logic_error("Cannot copy this frame");
-    const auto ySize = uint64_t(crop.width) * crop.height;
-    if (crop.left < 0 || crop.top < 0 || !crop.width || !crop.height ||
-        (crop.left | crop.top | crop.width | crop.height) % 2 ||
-        uint64_t(crop.left) + crop.width > format_.width ||
-        uint64_t(crop.top) + crop.height > format_.height || pixels.size() != ySize + ySize / 2)
-        throw std::invalid_argument("Invalid NV12 copy rectangle or destination size");
+    // ISP 已完成裁切，CPU 只需去掉每行尾部填充。
+    const auto width = format_.width;
+    const auto height = format_.height;
+    const size_t ySize = size_t(width) * height;
+    if (pixels.size() != ySize + ySize / 2)
+        throw std::invalid_argument("Invalid NV12 destination size");
 
     // 每个采集槽位只映射一次，CPU 读访问仍需 DMA-BUF 同步。
     if (!memory.mapped) {
@@ -236,13 +238,12 @@ void V4L2Capture::copyNv12Crop(const CameraFrame& frame, const v4l2_rect& crop,
     }
     dma_buf_sync sync{DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
     checkedIoctl(memory.dmaFd, DMA_BUF_IOCTL_SYNC, &sync, "Sync CPU read start");
-    const auto* y = memory.mapped + frame.offsets[0] + size_t(crop.top) * format_.stride + crop.left;
-    const auto* uv = memory.mapped + frame.offsets[1] + size_t(crop.top / 2) * format_.stride + crop.left;
-    for (uint32_t row = 0; row < crop.height; ++row)
-        std::memcpy(pixels.data() + size_t(row) * crop.width, y + size_t(row) * format_.stride, crop.width);
-    for (uint32_t row = 0; row < crop.height / 2; ++row)
-        std::memcpy(pixels.data() + ySize + size_t(row) * crop.width,
-                    uv + size_t(row) * format_.stride, crop.width);
+    const auto* y = memory.mapped + frame.offsets[0];
+    const auto* uv = memory.mapped + frame.offsets[1];
+    for (uint32_t row = 0; row < height; ++row)
+        std::memcpy(pixels.data() + size_t(row) * width, y + size_t(row) * format_.stride, width);
+    for (uint32_t row = 0; row < height / 2; ++row)
+        std::memcpy(pixels.data() + ySize + size_t(row) * width, uv + size_t(row) * format_.stride, width);
     sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
     checkedIoctl(memory.dmaFd, DMA_BUF_IOCTL_SYNC, &sync, "Sync CPU read end");
 }
@@ -292,17 +293,6 @@ void V4L2Capture::saveFrame(const CameraFrame& frame, const std::string& path) c
     munmap(const_cast<void*>(mapped), memory.length);
     if (failure)
         throw std::system_error(failure, std::generic_category(), "Save " + path);
-}
-
-void V4L2Capture::stop()
-{
-    if (!streaming_)
-        return;
-    auto type = captureType;
-    checkedIoctl(fd_, VIDIOC_STREAMOFF, &type, "STREAMOFF");
-    streaming_ = false;
-    for (auto& buffer : buffers_)
-        buffer.dequeued = false;
 }
 
 void V4L2Capture::close()

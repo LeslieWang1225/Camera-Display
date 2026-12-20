@@ -1,0 +1,50 @@
+#!/bin/sh
+# Buildroot 启动入口，3A 由应用独占。
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+dir=/opt/course-camera
+app=$dir/camera_app
+
+running() {
+    start-stop-daemon -K -t -q -x "$app"
+}
+
+ready() {
+    [ -c /dev/dri/card0 ] || return 1
+    for node in /dev/media[0-9]*; do
+        [ -c "$node" ] && break
+    done
+    [ -c "$node" ] || return 1
+    for path in /sys/class/video4linux/video*; do
+        [ -r "$path/name" ] && [ -c "/dev/${path##*/}" ] || continue
+        if grep -qx rkisp_mainpath "$path/name"; then return 0; fi
+    done
+    return 1
+}
+
+case "${1:-}" in
+    start)
+        running && exit 0
+        cd "$dir"
+        for i in $(seq 1 10); do
+            if ready; then
+                exec start-stop-daemon -S -b -o -x "$app" -- --ui
+            fi
+            sleep 1
+        done
+        echo "DSI or RKISP devices unavailable" >&2
+        exit 1
+        ;;
+    stop)
+        running || exit 0
+        start-stop-daemon -K -o -s TERM -x "$app"
+        for i in $(seq 1 10); do
+            running || exit 0
+            sleep 1
+        done
+        echo "Camera did not exit after SIGTERM" >&2
+        exit 1
+        ;;
+    restart) "$0" stop && "$0" start ;;
+    *) echo "Usage: $0 {start|stop|restart}" >&2; exit 1 ;;
+esac

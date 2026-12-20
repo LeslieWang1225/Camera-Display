@@ -9,7 +9,7 @@
 
 // 应用请求的输出尺寸和 ISP 裁切。实际布局由驱动返回。
 struct CaptureConfig {
-    std::string device = "/dev/video0";
+    std::string device;
     uint32_t width = 1920;
     uint32_t height = 1080;
     uint32_t bufferCount = 4;
@@ -42,7 +42,7 @@ struct CameraFrame {
 };
 
 // Again 表示等待被中断或暂时无帧，调用方可继续取帧。
-enum class DequeueResult { FrameReady, Again, Timeout };
+enum class DequeueResult { FrameReady, Again, Timeout, Stopped };
 
 // 管理设备、缓冲队列、导出的 fd 和设备配置恢复。
 class V4L2Capture {
@@ -56,12 +56,11 @@ public:
     const v4l2_rect& crop() const { return crop_; }
     std::size_t bufferCount() const { return buffers_.size(); }
     void start();
-    DequeueResult dequeue(CameraFrame& frame, int timeoutMs);
+    DequeueResult dequeue(CameraFrame& frame, int timeoutMs, int stopEventFd);
     // 确认下游已读完后，才把槽位归还给驱动。
     void requeue(uint32_t index);
-    void copyNv12Crop(const CameraFrame& frame, const v4l2_rect& crop, std::vector<uint8_t>& pixels);
+    void copyNv12(const CameraFrame& frame, std::vector<uint8_t>& pixels);
     void saveFrame(const CameraFrame& frame, const std::string& path) const;
-    void stop();
     void close();
 
 private:

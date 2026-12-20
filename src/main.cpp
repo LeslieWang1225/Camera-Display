@@ -1,21 +1,31 @@
 #include "display/display_preview.hpp"
+#include "display/drm_display.hpp"
+#include <QGuiApplication>
+#include "camera/aiq_manager.hpp"
+#include "inference/yolo_detector.hpp"
+#include "camera/media_controller.hpp"
 #include "capture/capture_stats.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <csignal>
+#include <system_error>
 #include <cstdio>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 
 namespace {
-static_assert(std::atomic<bool>::is_always_lock_free);
-std::atomic<bool> stopRequested{false};
-void requestStop(int) { stopRequested = true; }
+std::atomic<StopEvent*> signalTarget{nullptr};
+static_assert(decltype(signalTarget)::is_always_lock_free);
+void requestStop(int)
+{
+    if (auto* event = signalTarget.load()) event->request();
+}
 
 void usage()
 {
@@ -23,7 +33,7 @@ void usage()
     std::cout << "Usage: camera_app [--mode capture] [--device PATH] [--width N] [--height N]\n"
                  "                  [--frames N] [--duration SECONDS] [--save-frame PATH]\n"
                  "                  [--crop LEFT,TOP,WIDTH,HEIGHT]\n"
-                 "       camera_app --mode preview [--path rga|dmabuf-direct|cpu] [--async] [--osd] [--yolo] [--device PATH]\n"
+                 "       camera_app --mode preview [--path rga|cpu] [--async] [--osd] [--yolo] [--device PATH]\n"
                  "                  [--drm-device PATH] [--duration SECONDS] [--crop LEFT,TOP,WIDTH,HEIGHT]\n";
 }
 
@@ -56,7 +66,6 @@ v4l2_rect cropRect(const std::string& value)
 
 PreviewPath previewPath(const std::string& value)
 {
-    if (value == "dmabuf-direct") return PreviewPath::DmaBufDirect;
     if (value == "rga") return PreviewPath::Rga;
     if (value == "cpu") return PreviewPath::Cpu;
     throw std::invalid_argument("Unknown preview path: " + value);
@@ -126,10 +135,8 @@ Options parse(int argc, char** argv)
     if (options.previewMode) {
         if (options.frames || !options.sample.empty() || captureSizeSet)
             throw std::invalid_argument("Preview uses the native DSI size; use --duration and --crop");
-        if (options.preview.yolo && (options.preview.path != PreviewPath::Rga ||
-                                     options.config.device != "/dev/video0"))
-            throw std::invalid_argument("--yolo requires --path rga and /dev/video0");
-        options.preview.device = options.config.device;
+        if (options.preview.yolo && options.preview.path != PreviewPath::Rga)
+            throw std::invalid_argument("--yolo requires --path rga");
         if (options.seconds) options.preview.seconds = static_cast<int>(options.seconds);
         if (options.config.useCrop && options.preview.path == PreviewPath::Rga)
             throw std::invalid_argument("--path rga uses the full sensor view; omit --crop");
@@ -145,7 +152,7 @@ Options parse(int argc, char** argv)
     return options;
 }
 
-int runCapture(const Options& options)
+int runCapture(const Options& options, AiqManager& aiq, const StopEvent& stopRequested)
 {
     using Clock = std::chrono::steady_clock;
     V4L2Capture camera(options.config);
@@ -159,6 +166,7 @@ int runCapture(const Options& options)
               << "\ncrop=" << crop.left << ',' << crop.top << ',' << crop.width << ',' << crop.height
               << std::endl;
     camera.start();
+    aiq.streamStarted();
     // 存样前留出曝光稳定时间，帧数先达到上限时尝试保存最后一帧。
     const auto sampleReadyAt = Clock::now() + std::chrono::milliseconds(options.seconds == 1 ? 400 : 1000);
     const auto deadline = options.seconds ? Clock::now() + std::chrono::seconds(options.seconds)
@@ -170,11 +178,12 @@ int runCapture(const Options& options)
         const auto now = Clock::now();
         if (now >= deadline)
             break;
-        // 取帧最多等 1.5 秒，也受总运行时长约束。
-        const auto waitUntil = std::min(deadline, now + std::chrono::milliseconds(1500));
+        // 无帧故障和运行时长独立于停止事件。
+        const auto waitUntil = std::min(deadline, now + std::chrono::seconds(2));
         const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(waitUntil - now).count();
         CameraFrame frame{};
-        const auto status = camera.dequeue(frame, static_cast<int>(waitMs + 1));
+        const auto status = camera.dequeue(frame, static_cast<int>(waitMs + 1), stopRequested.fd());
+        if (status == DequeueResult::Stopped) break;
         if (status == DequeueResult::Again)
             continue;
         if (status == DequeueResult::Timeout) {
@@ -192,6 +201,7 @@ int runCapture(const Options& options)
                       << " uv_offset=" << frame.offsets[1] << " timestamp_us=" << frame.timestampUs
                       << " flags=0x" << std::hex << frame.flags << std::dec << std::endl;
         }
+        if (!(frame.flags & V4L2_BUF_FLAG_ERROR)) aiq.observeFrame();
         stats.observe(frame);
         if (frame.flags & V4L2_BUF_FLAG_ERROR) {
             ++errors;
@@ -203,6 +213,7 @@ int runCapture(const Options& options)
         }
         camera.requeue(frame.index);
     }
+    if (stopRequested && std::getenv("COURSE_PROFILE")) std::fprintf(stderr, "profile stop_received capture\n");
     camera.close();
     std::cout << "frames=" << stats.count << " sequence_gaps=" << stats.gaps << " error_frames=" << errors
               << " timeouts=" << timeouts << " fps=" << std::fixed << std::setprecision(2) << stats.fps()
@@ -213,20 +224,50 @@ int runCapture(const Options& options)
 
 int main(int argc, char** argv)
 {
-    std::signal(SIGINT, requestStop);
-    std::signal(SIGTERM, requestStop);
     try {
+        static StopEvent stopRequested;
+        signalTarget = &stopRequested;
+        struct sigaction action{};
+        action.sa_handler = requestStop;
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGINT, &action, nullptr) || sigaction(SIGTERM, &action, nullptr))
+            throw std::system_error(errno, std::generic_category(), "sigaction");
         if (argc == 2 && std::string(argv[1]) == "--help") {
             usage();
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--ui")
             return runCameraUi(argc, argv, stopRequested);
-        const auto options = parse(argc, argv);
-        if (!options.previewMode)
-            return runCapture(options);
-        displayStream(options.preview, stopRequested);
-        return 0;
+        auto options = parse(argc, argv);
+        std::optional<QGuiApplication> gui;
+        if (options.preview.osd) {
+            qputenv("QT_QPA_PLATFORM", "offscreen");
+            gui.emplace(argc, argv);
+        }
+        AiqManager::checkExclusive();
+        MediaController media(options.config.device);
+        if (options.config.device.empty()) options.config.device = media.nodes().mainPath;
+        if (options.preview.yolo && !media.usesMainPath(options.config.device))
+            throw std::invalid_argument("--yolo requires the RKISP MainPath");
+        int result = 0;
+        {
+            AiqManager aiq(media);
+            if (options.previewMode) {
+                std::optional<YoloDetector> detector;
+                if (options.preview.yolo) {
+                    options.preview.detector = &detector.emplace();
+                    detector->enable(true);
+                }
+                options.preview.device = options.config.device;
+                options.preview.selfPath = media.nodes().selfPath;
+                DsiOutput display(options.preview.drmDevice);
+                displayStream(options.preview, display, aiq, stopRequested);
+            } else {
+                result = runCapture(options, aiq, stopRequested);
+            }
+        }
+        media.restore();
+        return result;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

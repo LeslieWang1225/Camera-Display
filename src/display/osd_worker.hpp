@@ -37,6 +37,24 @@ public:
         return pending_;
     }
 
+    void redraw()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            requested_ = true;
+        }
+        wake_.notify_one();
+    }
+
+    void discard()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pending_ = -1;
+        }
+        wake_.notify_one();
+    }
+
     void flipped()
     {
         {
