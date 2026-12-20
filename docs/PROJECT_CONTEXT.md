@@ -1,82 +1,57 @@
-# RK3568 构建与板端环境
+# 构建环境、硬件映射与板端自启配置
 
-本文列出复现实验所需的工具、依赖和设备映射。硬件配置见 [IMX415 适配](IMX415_1080p60.md)，采集、显示和推理结果见[测试报告](TEST_RESULTS.md)。
+本文档记录 **ATK-DLRK3568** 的交叉构建依赖、硬件节点映射、内存数据布局及 Buildroot 持久安装与回退方式。驱动适配见 [IMX415_1080p60.md](IMX415_1080p60.md)，测试数据见 [TEST_RESULTS.md](TEST_RESULTS.md)。
 
-## 构建与依赖
+---
 
-参考系统为 ATK-DLRK3568、Rockchip Linux 5.10.160 和 Buildroot。主机使用 CMake 3.13 或更高版本和 Buildroot 交叉工具链，部署时使用 ADB。YOLOv8n 推理依赖位于项目目录内。
+## 一、构建工具与运行时依赖
 
-| 项目 | 路径或默认值 |
-| --- | --- |
-| SDK | [构建脚本](../scripts/build.sh) 内的 `sdk`，默认 `$HOME/rk3568_linux5.10_sdk` |
-| 交叉工具链 | SDK 下 `buildroot/output/rockchip_atk_dlrk3568/host/bin/aarch64-buildroot-linux-gnu-g++` |
-| 构建 | `./scripts/build.sh`，在脚本开头设置 `sdk`、`out` 和 `jobs` |
-| 部署 | `./scripts/deploy.sh BOARD_SERIAL [OUTPUT]`，如修改 `out`，请显式传入对应目录 |
-| YOLOv8 后处理 | `src/inference/yolo_decoder.cpp` 编入 `camera_app`，`src/inference/yolo_decoder.hpp` 定义 9 个 INT8 输出的解码接口。配套模型和运行库在 RK3568 上实测为 NC1HWC2、C2=8、w_stride=0，单通道分数图实际分配 16 通道。切换模型或运行库后重新查询 |
-| RKNN | `rknn/include/rknn_api.h` 用于编译，`rknn/lib/aarch64/librknnrt.so` 复制到程序同级目录 |
-| 模型与标签 | `model/yolov8n.rknn`、`model/coco_80_labels_list.txt`，部署时保留相对路径 |
-| 构建输出 | 主机 `/tmp/camera-yolo-build`，含 `camera_app`、`librknnrt.so` 和 `model/` |
-| 调试部署 | 板端 `/tmp/course-camera`，重启后可能清空。不会替换持久安装 |
-| RKAIQ 开发环境 | 已核对交叉编译器 sysroot 中的 `usr/include/rkaiq/uAPI2/`（sysctl、AE）及 `usr/lib/librkaiq.so`。参考板 `/usr/lib/librkaiq.so` 与 Buildroot target 库内容一致 |
-| Qt | SDK sysroot 下 `usr/include/qt5`，板端 `/usr/lib/qt/plugins/platforms/libqoffscreen.so` |
+| 项目 | 路径 / 说明 |
+| :--- | :--- |
+| **SDK 与工具链** | 默认 `$HOME/rk3568_linux5.10_sdk`，`aarch64-buildroot-linux-gnu-g++`（C++17） |
+| **编译脚本** | `./scripts/build.sh`（默认输出至主机 `/tmp/camera-yolo-build`） |
+| **调试部署** | `./scripts/deploy.sh <BOARD_SERIAL> [OUT_DIR]`（部署至板端 `/tmp/course-camera`，不覆盖持久安装） |
+| **RKAIQ 依赖** | SDK sysroot `usr/include/rkaiq/uAPI2/` 与 `/usr/lib/librkaiq.so`，配套 `/etc/iqfiles/` |
+| **RKNN 依赖** | 仓库 `rknn/include/rknn_api.h`、`rknn/lib/aarch64/librknnrt.so`（通过 ELF `$ORIGIN` 加载） |
+| **模型与标签** | `model/yolov8n.rknn`、`model/coco_80_labels_list.txt`（按 `/proc/self/exe` 相对路径定位） |
+| **图形与显示** | `libdrm`、`librga`、`Qt5Core / Qt5Gui`（`libqoffscreen.so`） |
 
-使用 `adb devices` 确认序列号。部署脚本检查设备树型号 `Alientek ATK-DLRK3568 Board`。模型与标签从 /proc/self/exe 对应的程序目录下的 model/ 加载，已验证从根目录启动。详见 [README](../README.md)。
+---
 
-### 运行时依赖
+## 二、硬件节点与数据布局
 
-| 组件 | 用途 |
-| --- | --- |
-| `model/yolov8n.rknn` | 单路 640×640 RGB888 输入，9 个 INT8 输出张量 |
-| `model/coco_80_labels_list.txt` | COCO 类别索引与标签映射 |
-| `librknnrt.so` | 随应用部署的 AArch64 RKNN 运行库，通过 ELF 的 `$ORIGIN` 加载 |
-| Qt 5 Core / Gui（offscreen）、中文字体 | 触摸界面、状态栏、检测框和文字 |
-| libdrm、librga、RKAIQ | 显示提交、硬件图像处理和 ISP 自动控制 |
-| `/etc/iqfiles/` | IMX415 对应的 IQ 文件，由进程内 AIQ 加载 |
+### 2.1 参考板硬件映射
 
-## 已验证的硬件映射
+应用运行时通过 `MediaController` 与 `evdev` 能力位自动发现设备节点，参考板典型映射如下：
 
-节点可能随内核和枚举顺序变化。通过 `media-ctl -p`、`v4l2-ctl --list-devices` 和 `cat /proc/bus/input/devices` 核对。
+| 子系统 | 设备节点 / 实测配置 |
+| :--- | :--- |
+| **相机链路** | IMX415（4-lane MIPI CSI-2, D-PHY0）→ RKISP21（`/dev/media0`） |
+| **视频流节点** | MainPath `/dev/video0`（1920×1080 NV12）、SelfPath `/dev/video1`（640×360 NV12） |
+| **ISP 运行态** | `/proc/rkisp-vir0`（帧率、`ErrCnt`、`frameloss`、`LSC`/`AWBGAIN`/`RAWAWB`/`RAWAE0`） |
+| **显示输出** | `/dev/dri/card0`（DSI-1 / VP1，1080×1920 @ 59.97 Hz，NV12 Overlay + ARGB8888 Primary） |
+| **触摸输入** | `dsi1_ts_gt9xx`（按 `EVIOCGBIT` / `INPUT_PROP_DIRECT` 自动识别，兼容 MT 协议 A/B） |
 
-| 硬件 | 实测配置 |
-| --- | --- |
-| 相机 | IMX415，MIPI CSI-2 四通道，D-PHY0 |
-| 主路 / 副路 | `/dev/video0` 1920×1080 NV12、`/dev/video1` 640×360 NV12 |
-| 传感器 / ISP | 本板曾枚举为 `/dev/v4l-subdev3`、`/dev/v4l-subdev0`，MediaController 按实体、使能链路和设备号解析 |
-| ISP 状态 | 采集中读 `/proc/rkisp-vir0`，检查帧率、frameloss、ErrCnt 和 3A 模块 |
-| 显示 | `/dev/dri/card0`，DSI-1，VP1，1080×1920，实测约 59.97 Hz。DSI 的 NV12 图层仅支持 rotate-0 和 reflect-y，竖屏需 RGA 或 CPU 旋转 |
-| 显示状态 | `/sys/kernel/debug/dri/0/summary`、`/sys/kernel/debug/dri/0/state` |
-| 触摸 | `dsi1_ts_gt9xx`，协议 A，BTN_TOUCH、ABS_MT_POSITION_X/Y、ABS_MT_TRACKING_ID，无 ABS_MT_SLOT，按能力位发现 |
-| 旧版外部 3A | `/etc/init.d/S40rkaiq_3A start` 或 `stop`，进程 `rkaiq_3A_server` |
+### 2.2 缓冲区与坐标布局
 
-### 数据布局
+- **主路 NV12**：ISP 输出 1920×1080 NV12，经 RGA（或 NEON CPU）逆时针旋转 90° 后写入 1080×1920 DRM 视频层（板端实测行跨度 `pitch = 1088` 字节，UV 偏移 `2,088,960` 字节，全程按驱动返回步长寻址）。DRM 色彩属性按名称解析 Rockchip `COLOR_SPACE`（`V4L2_COLORSPACE_JPEG`）或标准 `COLOR_ENCODING` / `COLOR_RANGE`。
+- **副路 RGB888 & 原生张量**：ISP SelfPath 输出 640×360 NV12，RGA 旋转 270°、BT.601 全范围转色并居中写入 640×640 RGB888 RKNN 输入缓冲（左右各 140 像素灰边仅初始化一次）。NPU 原生输出为紧排 `NC1HWC2`（`C2 = 8`，`w_stride = 0`），解码还原坐标时先做浮点去补边缩放 `(x - 140) * scaleX`、`y * scaleY` 再取整裁切。
 
-主路两条路径默认使用完整视野，输出 1920×1080 NV12，旋转后有效区域为 1080×1920。参考板的 DRM 视频层实测行跨度为 1088 字节，UV 平面偏移为 2,088,960 字节。缓冲区寻址使用驱动返回的行跨度与偏移，避免将有效宽度作为行跨度。
+---
 
-通过 `modetest -M rockchip -p` 核对图层的 possible_crtcs、formats 和 rotation。运行时按属性名查询，避免固定对象编号。此 SDK 在 `kernel/drivers/gpu/drm/rockchip/rockchip_drm_drv.c` 定义数值范围型 COLOR_SPACE，`rockchip_drm_vop2.c` 按 V4L2_COLORSPACE_JPEG 选择 BT.601 全范围。标准属性按 COLOR_ENCODING、COLOR_RANGE 的枚举名解析。
+## 三、Buildroot 持久安装与回退
 
-副路将 640×360 NV12 旋转为 360×640 有效区域，左右各补 140 像素，按 BT.601 全范围转换为 RGB888。模型坐标映射到竖屏时，横坐标减去 140 后乘 3，纵坐标直接乘 3，再裁剪至有效显示区域。实现见[推理模块](../src/inference/yolo_detector.cpp)。
+参考板通过 `/etc/init.d/rcS` 拉起开机服务，持久程序安装于 `/opt/course-camera/`：
 
-## 参考板的持久安装
+1. **开机自启脚本**：将 [scripts/S99course-camera](../scripts/S99course-camera) 安装为 `/etc/init.d/S99course-camera`（`0755`）。脚本等待 `/dev/dri/card0`、`/dev/media*` 及 `rkisp_mainpath` 就绪后后台启动 `/opt/course-camera/camera_app --ui`，支持防重复启动及 `SIGTERM` 平滑退出。
+2. **与系统外部 3A 互斥**：由于新版应用进程内独占 RKAIQ，在 `/etc/init.d/S40rkaiq_3A` 的 `start` 分支开头增加 `[ ! -x /etc/init.d/S99course-camera ] || exit 0`，避免双 3A 冲突；同时保留原脚本以便随时切回。
+3. **手动调试流程**：
 
-本板的 Buildroot `/etc/init.d/rcS` 依次调用 S 开头的服务脚本。持久程序为 `/opt/course-camera/camera_app --ui`，模型和运行库与程序同目录部署。临时部署脚本不更新持久安装。重刷系统镜像后需重新核对启动脚本。
-
-- 板端 `/etc/init.d/S40rkaiq_3A` 保留原服务，在 start 分支开头加 `[ ! -x /etc/init.d/S99course-camera ] || exit 0`，在 stop 分支开头加 `pidof rkaiq_3A_server >/dev/null || exit 0`。新版 S99 存在且可执行时，手动 start 也会跳过外部 3A。
-- [S99course-camera](../scripts/S99course-camera) 安装为 `/etc/init.d/S99course-camera`，权限 0755。启动前最多等待约 10 秒，检查 DRM、媒体节点和 rkisp_mainpath。应用自行发现触摸设备，开流前启动进程内 3A。重复 start 跳过已运行的实例，stop 发送 SIGTERM 并等待退出。进入调试前先停 S99，见[操作步骤](../README.md#44-qt-触摸操作)。
-- 仅取消应用开机启动时，停止 S99 后将其移出 init.d。下次开机会恢复外部 3A。不要只去掉执行位，rcS 仍会尝试执行脚本。
-
-本板升级前的三个文件保存在 `/opt/course-camera-pre-step8`，旧模型、标签和运行库与新版一致。回退需同时恢复应用和两个脚本。先退出手工运行的实例，再在板端执行以下命令。
-
-```sh
-(
-    set -e
-    cd /opt/course-camera-pre-step8
-    for f in camera_app S40rkaiq_3A S99course-camera; do test -x "$f"; done
-    /etc/init.d/S99course-camera stop
-    /etc/init.d/S40rkaiq_3A stop
-    cp -p camera_app /opt/course-camera/
-    cp -p S40rkaiq_3A S99course-camera /etc/init.d/
-    sync
-    /etc/init.d/S40rkaiq_3A start
-    /etc/init.d/S99course-camera start
-)
+```bash
+/etc/init.d/S99course-camera stop
+cd /tmp/course-camera && ./camera_app --ui
+# 调试完成后恢复开机自启待机
+/etc/init.d/S99course-camera start
 ```
+
+4. **切回系统外部 3A 服务**：若需恢复系统默认的 `rkaiq_3A_server`，停止并移出 `/etc/init.d/S99course-camera` 后，执行 `/etc/init.d/S40rkaiq_3A start` 即可。
