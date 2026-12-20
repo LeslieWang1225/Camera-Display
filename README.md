@@ -145,7 +145,6 @@ camera-display/
 │   ├── preview_worker.hpp            # 主路最新帧单槽队列与缓冲归还
 │   ├── pipeline_profile.hpp          # 分阶段耗时与 P95 性能统计
 │   └── main.cpp                      # CLI / UI 统一入口与信号处理
-├── tests/test_postprocess.cpp        # 主机端解码器单元测试（LUT / 分类 NMS / NC1HWC2）
 ├── model/                            # YOLOv8n INT8 模型与 COCO 80 类标签
 ├── rknn/                             # RKNN Runtime 头文件与 AArch64 运行库
 ├── tools/prepare_imx415_iq.py        # ISP21 1080p LSC 镜头阴影校正表生成脚本
@@ -227,11 +226,12 @@ COURSE_PROFILE=1 ./camera_app --mode preview --yolo --duration 60
 
 ### 4.5 单元测试与板端状态观测
 
-**主机离线解码器单元测试**（无需板端 SDK，覆盖 LUT 精度、分类 NMS、NC1HWC2 布局与边界条件）：
+**历史主机离线解码器单元测试**（无需板端 SDK，覆盖 LUT 精度、分类 NMS、NC1HWC2 布局与边界条件）。测试源码已从当前目录移除，可从提交 `d37eb76` 取出复测：
 
 ```bash
+git show d37eb76:tests/test_postprocess.cpp > /tmp/test_postprocess.cpp
 g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -fsanitize=address,undefined \
-    -Isrc tests/test_postprocess.cpp src/inference/yolo_decoder.cpp -o /tmp/test_postprocess
+    -Isrc /tmp/test_postprocess.cpp src/inference/yolo_decoder.cpp -o /tmp/test_postprocess
 /tmp/test_postprocess
 ```
 

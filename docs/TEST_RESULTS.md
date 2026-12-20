@@ -79,7 +79,7 @@
 ### 4.2 原生输出正确性与离线单元测试
 
 - **原生张量输出验证**：在 100 帧确定性输入对比中，双上下文固定绑定输出的 9 个 `NC1HWC2` 原生张量与标准 `rknn_outputs_get` 结果完全吻合；遇到非预期布局时可自动平滑回退至预分配 NCHW 路径（21.49 FPS）。
-- **主机端解码器单元测试**：[tests/test_postprocess.cpp](../tests/test_postprocess.cpp) 在 `-O2` 及 `ASan + UBSan` 下全部通过，覆盖 3 组 DFL 指数查表精度（绝对误差 `< 1e-5`）、同类抑制与跨类保留、非法量化参数校验、8 通道块跨界类别（Class 79）、同分确定性排序、坐标还原边界与 128 框容量上限。
+- **主机端解码器单元测试**：提交 `d37eb76` 中的 `tests/test_postprocess.cpp` 在 `-O2` 及 `ASan + UBSan` 下全部通过，覆盖 3 组 DFL 指数查表精度（绝对误差 `< 1e-5`）、同类抑制与跨类保留、非法量化参数校验、8 通道块跨界类别（Class 79）、同分确定性排序、坐标还原边界与 128 框容量上限。
 
 ---
 
@@ -151,8 +151,9 @@ FD、线程数与 DMA-BUF 分配全程恒定；进程 RSS 在前期图元缓存�
 
 ```bash
 # 1. 主机端解码器单元测试（含 ASan + UBSan）
+git show d37eb76:tests/test_postprocess.cpp > /tmp/test_postprocess.cpp
 g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -fsanitize=address,undefined \
-    -Isrc tests/test_postprocess.cpp src/inference/yolo_decoder.cpp -o /tmp/test_postprocess
+    -Isrc /tmp/test_postprocess.cpp src/inference/yolo_decoder.cpp -o /tmp/test_postprocess
 /tmp/test_postprocess
 
 # 2. 板端 4K30 主路硬件加速对照（RGA vs NEON CPU）
