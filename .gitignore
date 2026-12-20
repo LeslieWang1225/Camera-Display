@@ -24,6 +24,3 @@
 __pycache__/
 .vscode/
 .idea/
-
-# 本地协作规则
-/AGENTS.md
